@@ -96,7 +96,8 @@ fn build_apkg(dir: &Path) -> PathBuf {
     let mut zip = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default();
     zip.start_file("collection.anki2", opts).unwrap();
-    zip.write_all(&std::fs::read(&sqlite_path).unwrap()).unwrap();
+    zip.write_all(&std::fs::read(&sqlite_path).unwrap())
+        .unwrap();
     zip.start_file("media", opts).unwrap();
     zip.write_all(br#"{"0": "pic.png"}"#).unwrap();
     zip.start_file("0", opts).unwrap();

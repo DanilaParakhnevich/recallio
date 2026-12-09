@@ -16,7 +16,10 @@ pub fn fetch_transcription(word: &str, lang: Lang) -> Option<String> {
 
 fn get_text(url: &str) -> Option<String> {
     let mut resp = ureq::get(url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Recallio")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Recallio",
+        )
         .call()
         .ok()?;
     resp.body_mut().read_to_string().ok()
@@ -63,7 +66,8 @@ fn wiktionary_ipa(word: &str, lang: Lang) -> Option<String> {
     let wikitext = v.get("parse")?.get("wikitext")?.as_str()?;
 
     // Locate the language section (==Russian==, ==English==, ...).
-    let section_re = Regex::new(&format!(r"(?im)^==\s*{}\s*==\s*$", regex::escape(section))).ok()?;
+    let section_re =
+        Regex::new(&format!(r"(?im)^==\s*{}\s*==\s*$", regex::escape(section))).ok()?;
     let m = section_re.find(wikitext)?;
     let after = &wikitext[m.end()..];
 

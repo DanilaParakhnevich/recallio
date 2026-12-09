@@ -107,14 +107,38 @@ pub fn parse(html: &str) -> Vec<Segment> {
 
 fn is_block_break(lower: &str) -> bool {
     const BREAKS: &[&str] = &[
-        "br", "hr", "/p", "/div", "/li", "/tr", "/table", "/ul", "/ol", "/h1", "/h2", "/h3",
-        "/h4", "/h5", "/h6", "p", "div", "li", "tr", "table", "ul", "ol", "blockquote", "h1",
-        "h2", "h3", "h4", "h5", "h6",
+        "br",
+        "hr",
+        "/p",
+        "/div",
+        "/li",
+        "/tr",
+        "/table",
+        "/ul",
+        "/ol",
+        "/h1",
+        "/h2",
+        "/h3",
+        "/h4",
+        "/h5",
+        "/h6",
+        "p",
+        "div",
+        "li",
+        "tr",
+        "table",
+        "ul",
+        "ol",
+        "blockquote",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
     ];
     BREAKS.iter().any(|b| {
-        lower == *b
-            || lower.starts_with(&format!("{b} "))
-            || lower.starts_with(&format!("{b}/"))
+        lower == *b || lower.starts_with(&format!("{b} ")) || lower.starts_with(&format!("{b}/"))
     })
 }
 
@@ -257,7 +281,9 @@ fn decode_entities(s: &str) -> String {
             "apos" => Some('\''),
             "nbsp" => Some(' '),
             _ if name.starts_with("#x") || name.starts_with("#X") => {
-                u32::from_str_radix(&name[2..], 16).ok().and_then(char::from_u32)
+                u32::from_str_radix(&name[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
             }
             _ if name.starts_with('#') => name[1..].parse::<u32>().ok().and_then(char::from_u32),
             _ => None,
@@ -293,7 +319,10 @@ mod tests {
                 Segment::Text(" here".into()),
             ]
         );
-        assert_eq!(plain_text("Look <img src=\"cat.png\"> [sound:meow.mp3] here"), "Look here");
+        assert_eq!(
+            plain_text("Look <img src=\"cat.png\"> [sound:meow.mp3] here"),
+            "Look here"
+        );
     }
 
     #[test]

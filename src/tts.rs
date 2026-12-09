@@ -70,12 +70,10 @@ pub fn generate_audio(
 
     if mode != TtsMode::EspeakOnly {
         match google_tts(word, lang) {
-            Ok(bytes) => {
-                match std::fs::write(&cache_mp3, &bytes) {
-                    Ok(()) => return Ok(cache_mp3),
-                    Err(e) => errors.push(format!("cache write failed: {e}")),
-                }
-            }
+            Ok(bytes) => match std::fs::write(&cache_mp3, &bytes) {
+                Ok(()) => return Ok(cache_mp3),
+                Err(e) => errors.push(format!("cache write failed: {e}")),
+            },
             Err(e) => errors.push(format!("online TTS: {e}")),
         }
     }
@@ -109,7 +107,10 @@ fn google_tts(word: &str, lang: Lang) -> Result<Vec<u8>, String> {
         urlencoding::encode(word)
     );
     let mut resp = ureq::get(&url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
         .call()
         .map_err(|e| e.to_string())?;
     let buf = resp.body_mut().read_to_vec().map_err(|e| e.to_string())?;

@@ -1,14 +1,14 @@
-use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::Path;
 
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::db::Db;
 use crate::models::{now_secs, CardState};
-use crate::richtext::{plain_text, sanitize_media_name};
+use crate::richtext::{parse, plain_text, sanitize_media_name, Segment};
 
 pub struct ImportResult {
     pub decks: usize,
@@ -24,13 +24,25 @@ pub fn import_apkg(db: &Db, path: &Path) -> Result<ImportResult, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
 
-    let coll_bytes = read_collection(&mut zip)?;
+    // Anki stores its package format version in a protobuf `meta` entry.
+    // Packages without it are legacy (schema 11); version 3 uses a zstd-
+    // compressed schema-18 collection. See anki/rslib
+    // `import_export/package/meta.rs`.
+    let version = read_zip_file(&mut zip, "meta").and_then(|b| parse_meta_version(&b));
+    if version == Some(0) {
+        return Err(
+            "this package was created by a newer Anki version than this app \
+                    can read. Re-export it with 'Support older versions of Anki' enabled."
+                .to_string(),
+        );
+    }
+    let latest = version == Some(3);
 
-    let media_map = read_zip_file(&mut zip, "media")
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|s| parse_media(&s));
+    let coll_bytes = read_collection(&mut zip, version)?;
 
-    let media = extract_media(db, &mut zip, media_map.as_ref());
+    let media_map = read_zip_file(&mut zip, "media").and_then(|b| decode_media_map(&b, latest));
+
+    let media = extract_media(db, &mut zip, media_map.as_ref(), latest);
 
     // rusqlite needs a real file, so dump the collection to a temp file.
     let tmp = std::env::temp_dir().join(format!(
@@ -49,53 +61,85 @@ pub fn import_apkg(db: &Db, path: &Path) -> Result<ImportResult, String> {
     result
 }
 
-fn read_collection(zip: &mut zip::ZipArchive<std::fs::File>) -> Result<Vec<u8>, String> {
-    for name in ["collection.anki21", "collection.anki2", "collection.anki21b"] {
+fn read_collection(
+    zip: &mut zip::ZipArchive<std::fs::File>,
+    version: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    let preferred: &[&str] = match version {
+        Some(3) => &[
+            "collection.anki21b",
+            "collection.anki21",
+            "collection.anki2",
+        ],
+        _ => &[
+            "collection.anki21",
+            "collection.anki2",
+            "collection.anki21b",
+        ],
+    };
+    for name in preferred {
         if let Some(bytes) = read_zip_file(zip, name) {
-            if is_zstd(&bytes) {
-                return zstd::stream::decode_all(&bytes[..])
-                    .map_err(|e| format!("cannot decompress {name}: {e}"));
-            }
-            return Ok(bytes);
+            return if is_zstd(&bytes) {
+                zstd::stream::decode_all(&bytes[..])
+                    .map_err(|e| format!("cannot decompress {name}: {e}"))
+            } else {
+                Ok(bytes)
+            };
         }
     }
     Err("the package has no collection.anki2 / collection.anki21 / collection.anki21b".into())
+}
+
+/// The package `meta` entry is a protobuf with `Version version = 1`.
+fn parse_meta_version(bytes: &[u8]) -> Option<u64> {
+    let fields = pb_fields(bytes)?;
+    fields
+        .iter()
+        .find(|(num, _, _)| *num == 1)
+        .map(|(_, val, _)| *val)
 }
 
 fn is_zstd(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD]
 }
 
-fn import_collection(
-    conn: &Connection,
-    db: &Db,
-    media: usize,
-) -> Result<ImportResult, String> {
-    let has_col: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'col'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .unwrap_or(false);
-    if !has_col {
-        return Err(
-            "this package uses Anki's new database format (schema 18), which is not supported yet. \
-             Re-export the deck with 'Support older versions of Anki' enabled."
-                .to_string(),
-        );
+fn import_collection(conn: &Connection, db: &Db, media: usize) -> Result<ImportResult, String> {
+    if !table_exists(conn, "cards")? {
+        return Err("this file does not contain an Anki collection (no `cards` table)".to_string());
     }
 
-    let (models_json, decks_json, crt): (String, String, i64) = conn
-        .query_row("SELECT models, decks, crt FROM col LIMIT 1", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .map_err(|e| format!("cannot read Anki collection: {e}"))?;
+    // Schema 11 keeps notetypes/decks as JSON in `col`; since schema 15 they
+    // live in dedicated tables with protobuf blobs (see anki/rslib
+    // storage/upgrades/schema15_upgrade.sql). Fall back to the tables when
+    // the JSON was emptied.
+    let (models, decks, crt) = if table_exists(conn, "col")? {
+        let (models_json, decks_json, crt): (String, String, i64) = conn
+            .query_row("SELECT models, decks, crt FROM col LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| format!("cannot read Anki collection: {e}"))?;
+        let mut models = parse_models(&models_json);
+        if models.is_empty() {
+            models = models_from_tables(conn).unwrap_or_default();
+        }
+        let mut decks = parse_decks(&decks_json);
+        if decks.is_empty() {
+            decks = decks_from_tables(conn).unwrap_or_default();
+        }
+        (models, decks, crt)
+    } else {
+        (
+            models_from_tables(conn).unwrap_or_default(),
+            decks_from_tables(conn).unwrap_or_default(),
+            now_secs() - 30 * 86_400,
+        )
+    };
 
-    let models = parse_models(&models_json);
-    let decks = parse_decks(&decks_json);
+    if models.is_empty() {
+        return Err("this package uses a collection format not supported yet \
+                    (no note types found). Re-export it with 'Support older versions of Anki' enabled."
+            .to_string());
+    }
 
     let mut result = ImportResult {
         decks: 0,
@@ -170,13 +214,7 @@ fn import_collection(
                 .filter_map(|n| fields.get(n))
                 .find(|v| v.contains("{{c"))
                 .cloned()
-                .or_else(|| {
-                    model
-                        .fld_names
-                        .first()
-                        .and_then(|n| fields.get(n))
-                        .cloned()
-                })
+                .or_else(|| model.fld_names.first().and_then(|n| fields.get(n)).cloned())
                 .unwrap_or_default();
             let front = render_template(&qfmt, &fields, None, ord, false);
             let back = render_template(&afmt, &fields, None, ord, true);
@@ -251,22 +289,14 @@ fn import_collection(
             continue;
         }
 
-        let card_id = match db.add_card(
-            deck_id,
-            &front,
-            &back,
-            &word,
-            None,
-            None,
-            None,
-            Some(&akey),
-        ) {
-            Ok(id) => id,
-            Err(_) => {
-                result.skipped += 1;
-                continue;
-            }
-        };
+        let card_id =
+            match db.add_card(deck_id, &front, &back, &word, None, None, None, Some(&akey)) {
+                Ok(id) => id,
+                Err(_) => {
+                    result.skipped += 1;
+                    continue;
+                }
+            };
 
         let _ = db.set_schedule(
             card_id, sched.0, sched.1, sched.2, sched.3, sched.4, sched.5,
@@ -323,10 +353,54 @@ fn parse_media(json: &str) -> Option<HashMap<String, String>> {
     Some(map)
 }
 
+/// Newer packages store the media list as zstd-compressed protobuf
+/// (`MediaEntries`), with files inside the zip named by their index.
+fn decode_media_map(bytes: &[u8], latest: bool) -> Option<HashMap<String, String>> {
+    let data = if latest || is_zstd(bytes) {
+        zstd::stream::decode_all(bytes).ok()?
+    } else {
+        bytes.to_vec()
+    };
+    if data.first() == Some(&b'{') {
+        return parse_media(&String::from_utf8_lossy(&data));
+    }
+    parse_media_entries(&data)
+}
+
+fn parse_media_entries(bytes: &[u8]) -> Option<HashMap<String, String>> {
+    let entries = pb_fields(bytes)?;
+    let mut map = HashMap::new();
+    let mut index = 0usize;
+    for (num, _, data) in entries {
+        if num != 1 {
+            continue;
+        }
+        let fields = pb_fields(data)?;
+        let mut name = None;
+        let mut legacy_index = None;
+        for (n, val, d) in fields {
+            match n {
+                1 => name = Some(String::from_utf8_lossy(d).to_string()),
+                255 => legacy_index = Some(val),
+                _ => {}
+            }
+        }
+        if let Some(name) = name {
+            let key = legacy_index
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| index.to_string());
+            map.insert(key, name);
+        }
+        index += 1;
+    }
+    Some(map)
+}
+
 fn extract_media(
     db: &Db,
     zip: &mut zip::ZipArchive<std::fs::File>,
     media: Option<&HashMap<String, String>>,
+    latest: bool,
 ) -> usize {
     let map = match media {
         Some(m) => m,
@@ -356,12 +430,78 @@ fn extract_media(
                 continue;
             }
             let mut buf = Vec::new();
-            if f.read_to_end(&mut buf).is_ok() && std::fs::write(&out, &buf).is_ok() {
+            if f.read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            if latest || is_zstd(&buf) {
+                buf = match zstd::stream::decode_all(&buf[..]) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+            }
+            if std::fs::write(&out, &buf).is_ok() {
                 count += 1;
             }
         }
     }
     count
+}
+
+// ---- minimal protobuf reader (only what the package format needs) ----
+
+/// Decode protobuf fields into (field number, varint value, length-delimited
+/// bytes). Other wire types are skipped.
+fn pb_fields(mut b: &[u8]) -> Option<Vec<(u32, u64, &[u8])>> {
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let (key, n) = pb_varint(b)?;
+        b = &b[n..];
+        let num = (key >> 3) as u32;
+        match key & 7 {
+            0 => {
+                let (val, n) = pb_varint(b)?;
+                b = &b[n..];
+                out.push((num, val, &[][..]));
+            }
+            2 => {
+                let (len, n) = pb_varint(b)?;
+                b = &b[n..];
+                let len = len as usize;
+                if b.len() < len {
+                    return None;
+                }
+                out.push((num, 0, &b[..len]));
+                b = &b[len..];
+            }
+            1 => {
+                if b.len() < 8 {
+                    return None;
+                }
+                b = &b[8..];
+            }
+            5 => {
+                if b.len() < 4 {
+                    return None;
+                }
+                b = &b[4..];
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn pb_varint(mut b: &[u8]) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    for i in 0..10 {
+        let byte = *b.first()?;
+        b = &b[1..];
+        val |= ((byte & 0x7f) as u64) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Some((val, i + 1));
+        }
+    }
+    None
 }
 
 fn parse_models(json: &str) -> HashMap<i64, AnkiModel> {
@@ -408,8 +548,14 @@ fn parse_model(v: &Value) -> Option<AnkiModel> {
         .iter()
         .map(|t| {
             (
-                t.get("qfmt").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                t.get("afmt").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                t.get("qfmt")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                t.get("afmt")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             )
         })
         .collect();
@@ -436,6 +582,113 @@ fn parse_decks(json: &str) -> HashMap<i64, String> {
         }
     }
     map
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
+        |_| Ok(true),
+    )
+    .optional()
+    .map(|o| o.unwrap_or(false))
+    .map_err(|e| e.to_string())
+}
+
+/// Schema 15+ stores notetypes in `notetypes` / `fields` / `templates`
+/// tables; template formats and the cloze flag are protobuf fields.
+fn models_from_tables(conn: &Connection) -> Option<HashMap<i64, AnkiModel>> {
+    if !table_exists(conn, "notetypes").ok()? {
+        return None;
+    }
+    let mut models: HashMap<i64, AnkiModel> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, config FROM notetypes").ok()?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+            .ok()?;
+        for (id, config) in rows.flatten() {
+            let is_cloze = parse_notetype_kind(&config) == 1;
+            models.insert(
+                id,
+                AnkiModel {
+                    id,
+                    fld_names: Vec::new(),
+                    tmpls: Vec::new(),
+                    is_cloze,
+                },
+            );
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare("SELECT ntid, name FROM fields ORDER BY ntid, ord") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (ntid, name) in rows.flatten() {
+                if let Some(m) = models.get_mut(&ntid) {
+                    m.fld_names.push(name);
+                }
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare("SELECT ntid, config FROM templates ORDER BY ntid, ord") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+        {
+            for (ntid, config) in rows.flatten() {
+                if let Some(m) = models.get_mut(&ntid) {
+                    m.tmpls.push(parse_template_formats(&config));
+                }
+            }
+        }
+    }
+    models.retain(|_, m| !m.fld_names.is_empty());
+    if models.is_empty() {
+        None
+    } else {
+        Some(models)
+    }
+}
+
+fn decks_from_tables(conn: &Connection) -> Option<HashMap<i64, String>> {
+    if !table_exists(conn, "decks").ok()? {
+        return None;
+    }
+    let mut stmt = conn.prepare("SELECT id, name FROM decks").ok()?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .ok()?;
+    let map: HashMap<i64, String> = rows.flatten().collect();
+    if map.is_empty() {
+        None
+    } else {
+        Some(map)
+    }
+}
+
+fn parse_notetype_kind(config: &[u8]) -> u64 {
+    pb_fields(config)
+        .and_then(|fields| {
+            fields
+                .into_iter()
+                .find(|(num, _, _)| *num == 1)
+                .map(|(_, val, _)| val)
+        })
+        .unwrap_or(0)
+}
+
+fn parse_template_formats(config: &[u8]) -> (String, String) {
+    let mut qfmt = String::new();
+    let mut afmt = String::new();
+    if let Some(fields) = pb_fields(config) {
+        for (num, _, data) in fields {
+            let text = String::from_utf8_lossy(data).to_string();
+            match num {
+                1 => qfmt = text,
+                2 => afmt = text,
+                _ => {}
+            }
+        }
+    }
+    (qfmt, afmt)
 }
 
 /// Split Anki's field blob (joined with 0x1f) into a name -> value map.
@@ -608,7 +861,10 @@ fn render_tokens(
             Tok::FrontSide => out.push_str(front),
             Tok::Sec(name) => {
                 let (inner, next) = find_section(tokens, i);
-                let show = fields.get(name).map(|v| !v.trim().is_empty()).unwrap_or(false);
+                let show = fields
+                    .get(name)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
                 if show {
                     render_tokens(inner, fields, front, ord, reveal, out);
                 }
@@ -617,7 +873,10 @@ fn render_tokens(
             }
             Tok::Inv(name) => {
                 let (inner, next) = find_section(tokens, i);
-                let show = fields.get(name).map(|v| v.trim().is_empty()).unwrap_or(true);
+                let show = fields
+                    .get(name)
+                    .map(|v| v.trim().is_empty())
+                    .unwrap_or(true);
                 if show {
                     render_tokens(inner, fields, front, ord, reveal, out);
                 }
@@ -682,6 +941,337 @@ fn cloze_answer(source: &str, ord: usize) -> String {
         }
     }
     String::new()
+}
+
+// ---- export ----
+
+/// Schema 11 is what every Anki version (desktop, mobile, AnkiWeb) can still
+/// open, so an export in this shape imports without "newer Anki required"
+/// errors. Mirrors anki/rslib `storage/schema11.sql`.
+const EXPORT_SCHEMA: &str = r#"
+CREATE TABLE col (
+    id INTEGER PRIMARY KEY, crt INTEGER NOT NULL, mod INTEGER NOT NULL,
+    scm INTEGER NOT NULL, ver INTEGER NOT NULL, dty INTEGER NOT NULL,
+    usn INTEGER NOT NULL, ls INTEGER NOT NULL, conf TEXT NOT NULL,
+    models TEXT NOT NULL, decks TEXT NOT NULL, dconf TEXT NOT NULL, tags TEXT NOT NULL
+);
+CREATE TABLE notes (
+    id INTEGER PRIMARY KEY, guid TEXT NOT NULL, mid INTEGER NOT NULL,
+    mod INTEGER NOT NULL, usn INTEGER NOT NULL, tags TEXT NOT NULL,
+    flds TEXT NOT NULL, sfld INTEGER NOT NULL, csum INTEGER NOT NULL,
+    flags INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE cards (
+    id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL,
+    ord INTEGER NOT NULL, mod INTEGER NOT NULL, usn INTEGER NOT NULL,
+    type INTEGER NOT NULL, queue INTEGER NOT NULL, due INTEGER NOT NULL,
+    ivl INTEGER NOT NULL, factor INTEGER NOT NULL, reps INTEGER NOT NULL,
+    lapses INTEGER NOT NULL, left INTEGER NOT NULL, odue INTEGER NOT NULL,
+    odid INTEGER NOT NULL, flags INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE revlog (
+    id INTEGER PRIMARY KEY, cid INTEGER NOT NULL, usn INTEGER NOT NULL,
+    ease INTEGER NOT NULL, ivl INTEGER NOT NULL, lastIvl INTEGER NOT NULL,
+    factor INTEGER NOT NULL, time INTEGER NOT NULL, type INTEGER NOT NULL
+);
+CREATE TABLE graves (usn INTEGER NOT NULL, oid INTEGER NOT NULL, type INTEGER NOT NULL);
+CREATE INDEX ix_notes_usn ON notes (usn);
+CREATE INDEX ix_cards_usn ON cards (usn);
+CREATE INDEX ix_revlog_usn ON revlog (usn);
+CREATE INDEX ix_cards_nid ON cards (nid);
+CREATE INDEX ix_cards_sched ON cards (did, queue, due);
+CREATE INDEX ix_revlog_cid ON revlog (cid);
+CREATE INDEX ix_notes_csum ON notes (csum);
+"#;
+
+/// Export one deck as a legacy `.apkg` (schema 11, `collection.anki2`).
+/// Referenced pictures and sounds are embedded; scheduling is preserved.
+/// Returns the number of exported cards.
+pub fn export_apkg(db: &Db, deck_id: i64, dest: &Path) -> Result<usize, String> {
+    let deck_name = db
+        .deck_name(deck_id)
+        .ok_or_else(|| "deck not found".to_string())?;
+    let cards = db.list_cards(deck_id, "");
+    let now = now_secs();
+    let crt = now - now.rem_euclid(86_400);
+
+    let media_dir = db.data_dir.join("media");
+    let mut media: BTreeSet<String> = BTreeSet::new();
+    for card in &cards {
+        for html in [&card.front, &card.back] {
+            for segment in parse(html) {
+                if let Segment::Image(name) | Segment::Sound(name) = segment {
+                    let name = sanitize_media_name(&name);
+                    if !name.is_empty() && media_dir.join(&name).is_file() {
+                        media.insert(name);
+                    }
+                }
+            }
+        }
+        if let Some(name) = &card.audio_file {
+            let name = sanitize_media_name(name);
+            if !name.is_empty() && media_dir.join(&name).is_file() {
+                media.insert(name);
+            }
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "recallio_export_{}_{}.anki2",
+        std::process::id(),
+        now
+    ));
+    let result = (|| {
+        write_export_collection(&tmp, &cards, &deck_name, crt, now)?;
+        write_export_zip(dest, &tmp, &media_dir, &media)?;
+        Ok(cards.len())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+fn write_export_collection(
+    path: &Path,
+    cards: &[crate::models::Card],
+    deck_name: &str,
+    crt: i64,
+    now: i64,
+) -> Result<(), String> {
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    conn.execute_batch(EXPORT_SCHEMA)
+        .map_err(|e| e.to_string())?;
+    let model_id = now * 1000;
+
+    let model = serde_json::json!({
+        "id": model_id,
+        "name": "Recallio Basic",
+        "type": 0,
+        "mod": now,
+        "usn": 0,
+        "sortf": 0,
+        "did": 1,
+        "tags": [],
+        "flds": [
+            {"name": "Front", "ord": 0, "sticky": false, "rtl": false, "font": "Arial", "size": 20},
+            {"name": "Back", "ord": 1, "sticky": false, "rtl": false, "font": "Arial", "size": 20}
+        ],
+        "tmpls": [{
+            "name": "Card 1",
+            "ord": 0,
+            "qfmt": "{{Front}}",
+            "afmt": "{{Back}}",
+            "bqfmt": "",
+            "bafmt": "",
+            "did": null,
+            "bfont": "Arial",
+            "bsize": 12
+        }],
+        "css": ".card {\n  font-family: Arial;\n  font-size: 20px;\n  text-align: center;\n  color: black;\n  background-color: white;\n}\n",
+        "latexPre": "\\documentclass[12pt]{article}\n\\begin{document}\n",
+        "latexPost": "\\end{document}",
+        "latexsvg": false,
+        "req": [[0, "any", [0]]],
+        "originalStockKind": 1
+    });
+    let mut models = serde_json::Map::new();
+    models.insert(model_id.to_string(), model);
+
+    let deck = serde_json::json!({
+        "id": 1,
+        "name": deck_name,
+        "desc": "",
+        "mod": now,
+        "usn": 0,
+        "collapsed": false,
+        "browserCollapsed": false,
+        "newToday": [0, 0],
+        "revToday": [0, 0],
+        "lrnToday": [0, 0],
+        "timeToday": [0, 0],
+        "conf": 1,
+        "dyn": 0,
+        "extendNew": 0,
+        "extendRev": 0
+    });
+    let mut decks = serde_json::Map::new();
+    decks.insert("1".to_string(), deck);
+
+    let dconf = serde_json::json!({
+        "1": {
+            "id": 1,
+            "mod": now,
+            "name": "Default",
+            "usn": 0,
+            "maxTaken": 60,
+            "autoplay": true,
+            "timer": 0,
+            "replayq": true,
+            "new": {
+                "bury": false,
+                "delays": [1.0, 10.0],
+                "initialFactor": 2500,
+                "ints": [1, 4, 0],
+                "order": 1,
+                "perDay": 20
+            },
+            "rev": {
+                "bury": false,
+                "ease4": 1.3,
+                "ivlFct": 1.0,
+                "maxIvl": 36500,
+                "perDay": 200,
+                "hardFactor": 1.2
+            },
+            "lapse": {
+                "delays": [10.0],
+                "leechAction": 1,
+                "leechFails": 8,
+                "minInt": 1,
+                "mult": 0.0
+            },
+            "dyn": false
+        }
+    });
+
+    let conf = serde_json::json!({
+        "activeDecks": [1],
+        "curDeck": 1,
+        "newSpread": 0,
+        "collapseTime": 1200,
+        "timeLim": 0,
+        "estTimes": true,
+        "dueCounts": true,
+        "curModel": null,
+        "nextPos": 1,
+        "sortType": "noteFld",
+        "sortBackwards": false,
+        "addToCur": true,
+        "newBury": false,
+        "schedVer": 2
+    });
+
+    conn.execute(
+        "INSERT INTO col (id, crt, mod, scm, ver, dty, usn, ls, conf, models, decks, dconf, tags)
+         VALUES (1, ?1, ?2, ?3, 11, 0, 0, 0, ?4, ?5, ?6, ?7, '{}')",
+        params![
+            crt,
+            now,
+            now * 1000,
+            conf.to_string(),
+            serde_json::Value::Object(models).to_string(),
+            serde_json::Value::Object(decks).to_string(),
+            dconf.to_string(),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+    for (i, card) in cards.iter().enumerate() {
+        let note_id = 1_000_000_000 + i as i64;
+        let card_id = 1_100_000_000 + i as i64;
+        // Guids must be unique per note; Anki deduplicates on them.
+        let guid = format!("rc{:x}", card.id);
+        let fields = format!("{}\u{1f}{}", card.front, card.back);
+        conn.execute(
+            "INSERT INTO notes (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
+             VALUES (?1, ?2, ?3, ?4, 0, '', ?5, ?6, 0, 0, '')",
+            params![
+                note_id,
+                guid,
+                model_id,
+                now,
+                fields,
+                plain_text(&card.front)
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (kind, queue, due, ivl, left) = export_schedule(card, i, crt);
+        conn.execute(
+            "INSERT INTO cards (id, nid, did, ord, mod, usn, type, queue, due, ivl,
+             factor, reps, lapses, left, odue, odid, flags, data)
+             VALUES (?1, ?2, 1, 0, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, 0, '')",
+            params![
+                card_id,
+                note_id,
+                now,
+                kind,
+                queue,
+                due,
+                ivl,
+                (card.ease * 1000.0).round() as i64,
+                card.reps,
+                card.lapses,
+                left
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Map the local (unix-timestamp based) schedule onto Anki card fields:
+/// type (0 new, 1 learning, 2 review, 3 relearning), queue, due (position for
+/// new, seconds for learning, day number for review), interval days and left
+/// (1000 + remaining learning steps).
+fn export_schedule(
+    card: &crate::models::Card,
+    index: usize,
+    crt: i64,
+) -> (i64, i64, i64, i64, i64) {
+    match card.state {
+        CardState::New => (0, 0, index as i64, 0, 0),
+        CardState::Learning => (1, 1, card.due.max(0), 0, 1001),
+        CardState::Relearning => (
+            3,
+            1,
+            card.due.max(0),
+            card.interval.round().max(0.0) as i64,
+            1001,
+        ),
+        CardState::Review => {
+            let day = ((card.due - crt) / 86_400).max(0);
+            let ivl = card.interval.round().max(1.0) as i64;
+            (2, 2, day, ivl, 0)
+        }
+    }
+}
+
+fn write_export_zip(
+    dest: &Path,
+    collection: &Path,
+    media_dir: &Path,
+    media: &BTreeSet<String>,
+) -> Result<(), String> {
+    let file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipWriter::new(file);
+    let deflated = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+    zip.start_file("collection.anki2", deflated)
+        .map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(collection).map_err(|e| e.to_string())?;
+    zip.write_all(&bytes).map_err(|e| e.to_string())?;
+
+    // Legacy media map: plain JSON `{ "<zip entry>": "<filename>" }`.
+    let mut map = serde_json::Map::new();
+    for (i, name) in media.iter().enumerate() {
+        zip.start_file(i.to_string(), stored)
+            .map_err(|e| e.to_string())?;
+        let bytes = std::fs::read(media_dir.join(name)).map_err(|e| e.to_string())?;
+        zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        map.insert(i.to_string(), Value::from(name.as_str()));
+    }
+
+    zip.start_file("media", deflated)
+        .map_err(|e| e.to_string())?;
+    zip.write_all(serde_json::Value::Object(map).to_string().as_bytes())
+        .map_err(|e| e.to_string())?;
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -760,5 +1350,109 @@ mod tests {
             "The capital of France is Paris."
         );
         assert_eq!(cloze_answer(source, 1), "Paris");
+    }
+
+    #[test]
+    fn exports_package_that_imports_back() {
+        let base = std::env::temp_dir().join(format!(
+            "recallio_export_test_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let db = Db::open(&data_dir).unwrap();
+        std::fs::write(data_dir.join("media").join("pic.png"), b"png-bytes").unwrap();
+
+        let deck = db.get_or_create_deck("Export test").unwrap();
+        db.add_card(
+            deck,
+            r#"<div>Hello</div><img src="pic.png">cat"#,
+            "кот",
+            "cat",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let reviewed = db
+            .add_card(deck, "Question", "Answer", "q", None, None, None, None)
+            .unwrap();
+        let now = now_secs();
+        let crt = now - now.rem_euclid(86_400);
+        db.set_schedule(
+            reviewed,
+            crt + 5 * 86_400,
+            5.0,
+            2.5,
+            7,
+            0,
+            CardState::Review,
+        )
+        .unwrap();
+
+        let dest = base.join("deck.apkg");
+        assert_eq!(export_apkg(&db, deck, &dest).unwrap(), 2);
+
+        // The package carries a schema-11 collection and the legacy media map.
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+        let media: Value = {
+            let mut f = zip.by_name("media").unwrap();
+            let mut s = String::new();
+            f.read_to_string(&mut s).unwrap();
+            serde_json::from_str(&s).unwrap()
+        };
+        assert_eq!(media["0"], "pic.png");
+        assert!(zip.by_name("0").is_ok());
+        let coll = {
+            let mut f = zip.by_name("collection.anki2").unwrap();
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        drop(zip);
+
+        let coll_path = base.join("collection.anki2");
+        std::fs::write(&coll_path, &coll).unwrap();
+        let conn = Connection::open(&coll_path).unwrap();
+        let (ver, models): (i64, String) = conn
+            .query_row("SELECT ver, models FROM col", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(ver, 11);
+        assert!(models.contains("Recallio Basic"));
+        let (kind, queue, day): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT cards.type, cards.queue, cards.due FROM cards
+                 JOIN notes ON notes.id = cards.nid WHERE notes.guid = ?1",
+                params![format!("rc{:x}", reviewed)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((kind, queue, day), (2, 2, 5));
+        drop(conn);
+
+        // Round trip into a clean database.
+        let db2 = Db::open(&base.join("data2")).unwrap();
+        let imported = import_apkg(&db2, &dest).unwrap();
+        assert_eq!(imported.cards, 2);
+        assert_eq!(imported.media, 1);
+        let deck2 = imported.first_deck.expect("deck");
+        let cards = db2.list_cards(deck2, "");
+        assert_eq!(cards.len(), 2);
+        assert!(cards
+            .iter()
+            .any(|c| c.front.contains(r#"<img src="pic.png">"#)));
+        assert!(base.join("data2/media/pic.png").exists());
+        let rev = cards
+            .iter()
+            .find(|c| c.state == CardState::Review)
+            .expect("review card");
+        assert_eq!((rev.due - crt) / 86_400, 5);
+        assert_eq!(rev.interval, 5.0);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

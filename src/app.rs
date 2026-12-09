@@ -9,16 +9,10 @@ use crate::audio::Audio;
 use crate::db::Db;
 use crate::i18n::{self, UiLang};
 use crate::lang::Lang;
-use crate::models::{now_secs, Card, Deck, Grade};
+use crate::models::{now_secs, Card, CardState, Deck, Grade};
 use crate::richtext::{self, Segment};
+use crate::srs::SrsConfig;
 use crate::tts::{self, TtsMode};
-
-const ACCENT: Color32 = Color32::from_rgb(66, 133, 244);
-const ACCENT_DIM: Color32 = Color32::from_rgb(39, 71, 122);
-const BG: Color32 = Color32::from_rgb(22, 24, 30);
-const SURFACE: Color32 = Color32::from_rgb(31, 34, 41);
-const TEXT_DIM: Color32 = Color32::from_rgb(152, 158, 170);
-const BORDER: Color32 = Color32::from_rgb(45, 49, 59);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -27,6 +21,94 @@ enum Tab {
     Add,
     Import,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Midnight,
+}
+
+impl Theme {
+    const ALL: [Theme; 2] = [Theme::Light, Theme::Midnight];
+
+    fn code(self) -> &'static str {
+        match self {
+            Theme::Light => "light",
+            Theme::Midnight => "midnight",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "light" => Some(Theme::Light),
+            "midnight" | "dark" => Some(Theme::Midnight),
+            _ => None,
+        }
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Theme::Light => "theme_light",
+            Theme::Midnight => "theme_midnight",
+        }
+    }
+
+    fn palette(self) -> Palette {
+        match self {
+            Theme::Light => Palette {
+                accent: Color32::from_rgb(45, 110, 226),
+                accent_dim: Color32::from_rgb(208, 224, 250),
+                bg: Color32::from_rgb(244, 245, 248),
+                surface: Color32::from_rgb(253, 253, 254),
+                sidebar: Color32::from_rgb(234, 236, 241),
+                text: Color32::from_rgb(30, 33, 40),
+                text_dim: Color32::from_rgb(103, 110, 124),
+                border: Color32::from_rgb(214, 218, 226),
+                hover: Color32::from_rgb(228, 232, 240),
+                extreme_bg: Color32::WHITE,
+                faint_bg: Color32::from_rgb(239, 241, 245),
+            },
+            Theme::Midnight => Palette {
+                accent: Color32::from_rgb(96, 156, 255),
+                accent_dim: Color32::from_rgb(28, 48, 86),
+                bg: Color32::from_rgb(11, 15, 26),
+                surface: Color32::from_rgb(19, 25, 40),
+                sidebar: Color32::from_rgb(14, 19, 32),
+                text: Color32::from_rgb(220, 228, 244),
+                text_dim: Color32::from_rgb(126, 138, 162),
+                border: Color32::from_rgb(35, 45, 66),
+                hover: Color32::from_rgb(30, 40, 60),
+                extreme_bg: Color32::from_rgb(7, 10, 18),
+                faint_bg: Color32::from_rgb(16, 22, 34),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    accent: Color32,
+    accent_dim: Color32,
+    bg: Color32,
+    surface: Color32,
+    sidebar: Color32,
+    text: Color32,
+    text_dim: Color32,
+    border: Color32,
+    hover: Color32,
+    extreme_bg: Color32,
+    faint_bg: Color32,
+}
+
+struct UndoGrade {
+    card_id: i64,
+    due: i64,
+    interval: f64,
+    ease: f64,
+    reps: i64,
+    lapses: i64,
+    state: CardState,
 }
 
 #[derive(Clone, Copy)]
@@ -71,9 +153,12 @@ pub struct RecallioApp {
     // import
     import_path: String,
     import_job: Option<mpsc::Receiver<Result<ImportResult, String>>>,
+    // export
+    export_job: Option<mpsc::Receiver<Result<usize, String>>>,
 
     // browse
     search: String,
+    browse_page: usize,
     expanded: HashSet<i64>,
     previews: HashMap<i64, (String, String)>,
 
@@ -84,6 +169,15 @@ pub struct RecallioApp {
     default_lang: Lang,
     tts_mode: TtsMode,
     ui_lang: UiLang,
+    theme: Theme,
+    palette: Palette,
+    srs: SrsConfig,
+    space_grades: bool,
+
+    // review helpers
+    undo: Option<UndoGrade>,
+    confirm_reset_deck: bool,
+    confirm_wipe: bool,
 
     // background jobs
     trans_job: Option<(TransTarget, String, mpsc::Receiver<Option<String>>)>,
@@ -95,8 +189,10 @@ pub struct RecallioApp {
 
 impl RecallioApp {
     pub fn new(cc: &eframe::CreationContext<'_>, db: Db) -> Self {
-        install_theme(&cc.egui_ctx);
+        Self::with_ctx(&cc.egui_ctx, db)
+    }
 
+    fn with_ctx(ctx: &egui::Context, db: Db) -> Self {
         let default_lang = db
             .get_setting("default_lang")
             .and_then(|s| Lang::from_code(&s))
@@ -109,6 +205,16 @@ impl RecallioApp {
             .get_setting("ui_lang")
             .map(|s| UiLang::from_code(&s))
             .unwrap_or(UiLang::Ru);
+        let theme = db
+            .get_setting("theme")
+            .and_then(|s| Theme::from_code(&s))
+            .unwrap_or(Theme::Midnight);
+        let srs = SrsConfig::load(|k| db.get_setting(k));
+        let space_grades = db
+            .get_setting("space_grades")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        install_theme(ctx, theme);
 
         let decks = db.list_decks(now_secs());
         let selected_deck = decks.first().map(|d| d.id);
@@ -137,13 +243,22 @@ impl RecallioApp {
             new_deck_name: String::new(),
             import_path: String::new(),
             import_job: None,
+            export_job: None,
             search: String::new(),
+            browse_page: 0,
             expanded: HashSet::new(),
             previews: HashMap::new(),
             textures: HashMap::new(),
             default_lang,
             tts_mode,
             ui_lang,
+            theme,
+            palette: theme.palette(),
+            srs,
+            space_grades,
+            undo: None,
+            confirm_reset_deck: false,
+            confirm_wipe: false,
             trans_job: None,
             tts_job: None,
             status,
@@ -179,10 +294,47 @@ impl RecallioApp {
             .selected_deck
             .and_then(|id| self.db.next_due(id, now_secs()));
         self.show_answer = false;
+        self.confirm_reset_deck = false;
+    }
+
+    /// After a full wipe there are no decks; creating a card should still work,
+    /// so fall back to a default deck that is created on demand.
+    fn ensure_default_deck(&mut self) -> Option<i64> {
+        let name = self.t("default_deck_name").to_string();
+        match self.db.get_or_create_deck(&name) {
+            Ok(id) => {
+                self.refresh_decks();
+                self.selected_deck = Some(id);
+                Some(id)
+            }
+            Err(e) => {
+                self.status = self.tf("status_save_failed", &[&e]);
+                None
+            }
+        }
+    }
+
+    fn undo_last(&mut self) {
+        let Some(u) = self.undo.take() else {
+            return;
+        };
+        if self
+            .db
+            .set_schedule(
+                u.card_id, u.due, u.interval, u.ease, u.reps, u.lapses, u.state,
+            )
+            .is_ok()
+        {
+            self.current = self.db.get_card(u.card_id);
+            self.show_answer = false;
+            self.refresh_decks();
+            self.status = self.t("status_undone").to_string();
+        }
     }
 
     fn select_deck(&mut self, id: i64) {
         self.selected_deck = Some(id);
+        self.browse_page = 0;
         self.tab = Tab::Review;
         self.show_answer = false;
         self.refresh_current();
@@ -394,6 +546,8 @@ impl RecallioApp {
                     }
                     self.expanded.clear();
                     self.previews.clear();
+                    self.search.clear();
+                    self.browse_page = 0;
                     self.refresh_current();
                     self.tab = Tab::Browse;
                 }
@@ -406,11 +560,31 @@ impl RecallioApp {
                 Err(mpsc::TryRecvError::Disconnected) => {}
             }
         }
+
+        // export
+        if let Some(rx) = self.export_job.take() {
+            match rx.try_recv() {
+                Ok(Ok(n)) => {
+                    self.status = self.tf("status_exported", &[&n.to_string()]);
+                }
+                Ok(Err(e)) => {
+                    self.status = self.tf("status_export_failed", &[&e]);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.export_job = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
     }
 
     // ---- rich card rendering ----
 
-    fn texture_for(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::load::SizedTexture> {
+    fn texture_for(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+    ) -> Option<egui::load::SizedTexture> {
         if let Some(entry) = self.textures.get(path) {
             return entry.as_ref().map(egui::load::SizedTexture::from_handle);
         }
@@ -446,9 +620,7 @@ impl RecallioApp {
                     match self.texture_for(ui.ctx(), &path) {
                         Some(tex) => {
                             let size = tex.size;
-                            let scale = (max_w / size.x)
-                                .min(max_img_height / size.y)
-                                .min(1.0);
+                            let scale = (max_w / size.x).min(max_img_height / size.y).min(1.0);
                             let display = size * scale.max(0.05);
                             ui.add(
                                 egui::Image::new(egui::load::SizedTexture::new(tex.id, display))
@@ -460,7 +632,7 @@ impl RecallioApp {
                                 RichText::new(self.tf("media_missing", &[&name]))
                                     .italics()
                                     .size(12.0)
-                                    .color(TEXT_DIM),
+                                    .color(self.palette.text_dim),
                             );
                         }
                     }
@@ -477,9 +649,18 @@ impl RecallioApp {
                         continue;
                     }
                     let label = self.t("play_audio").to_string();
-                    let btn = egui::Button::new(RichText::new(label).size(13.0))
-                        .min_size(egui::vec2(0.0, 28.0));
-                    if ui.add(btn).on_hover_text(name).clicked() {
+                    if icon_text_button(
+                        ui,
+                        "🔊",
+                        &label,
+                        None,
+                        self.palette.text,
+                        egui::vec2(0.0, BTN_H),
+                        true,
+                    )
+                    .on_hover_text(name)
+                    .clicked()
+                    {
                         to_play = Some(path);
                     }
                 }
@@ -493,7 +674,11 @@ impl RecallioApp {
 impl eframe::App for RecallioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let busy = self.trans_job.is_some() || self.tts_job.is_some() || self.import_job.is_some();
+        handle_window_resize(&ctx);
+        let busy = self.trans_job.is_some()
+            || self.tts_job.is_some()
+            || self.import_job.is_some()
+            || self.export_job.is_some();
         if busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
@@ -501,9 +686,23 @@ impl eframe::App for RecallioApp {
 
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(self.status.as_str()).small().color(TEXT_DIM));
+                ui.label(
+                    RichText::new(self.status.as_str())
+                        .small()
+                        .color(self.palette.text_dim),
+                );
             });
         });
+
+        egui::Panel::top("topbar")
+            .frame(
+                egui::Frame::default()
+                    .fill(self.palette.surface)
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
+            )
+            .show(ui, |ui| {
+                self.topbar(ui);
+            });
 
         egui::Panel::left("sidebar_v2")
             .resizable(true)
@@ -512,7 +711,7 @@ impl eframe::App for RecallioApp {
             .max_size(340.0)
             .frame(
                 egui::Frame::default()
-                    .fill(Color32::from_rgb(26, 28, 35))
+                    .fill(self.palette.sidebar)
                     .inner_margin(egui::Margin::symmetric(12, 10)),
             )
             .show(ui, |ui| {
@@ -528,31 +727,39 @@ impl eframe::App for RecallioApp {
 impl RecallioApp {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.label(RichText::new("Recallio").size(24.0).strong());
-        ui.label(
-            RichText::new(self.t("tagline"))
-                .size(11.0)
-                .color(TEXT_DIM),
-        );
-        ui.add_space(14.0);
 
-        let new_deck_label = format!("➕ {}", self.t("new_deck"));
-        if ui
-            .add(
-                egui::Button::new(RichText::new(new_deck_label).size(14.0))
-                    .min_size(egui::vec2(ui.available_width(), 34.0)),
-            )
-            .clicked()
-        {
-            self.adding_deck = !self.adding_deck;
-            self.new_deck_name.clear();
-        }
+        let spacing = ui.spacing().item_spacing.x;
+        let btn_w = ((ui.available_width() - spacing) / 2.0).max(60.0);
+        let import_selected = self.tab == Tab::Import;
+        ui.horizontal(|ui| {
+            let new_deck_label = self.t("new_deck").to_string();
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(new_deck_label).size(13.0))
+                        .min_size(egui::vec2(btn_w, BTN_H)),
+                )
+                .clicked()
+            {
+                self.adding_deck = !self.adding_deck;
+                self.new_deck_name.clear();
+            }
+            let import_btn = egui::Button::new(RichText::new(self.t("tab_import")).size(13.0))
+                .min_size(egui::vec2(btn_w, BTN_H))
+                .fill(if import_selected {
+                    self.palette.accent_dim
+                } else {
+                    Color32::TRANSPARENT
+                });
+            if ui.add(import_btn).clicked() {
+                self.tab = Tab::Import;
+            }
+        });
         if self.adding_deck {
             let mut submitted = false;
             let deck_hint = self.t("deck_name").to_string();
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("✓").clicked() {
+                    if icon_button(ui, "✓", 13.0, true, "").clicked() {
                         submitted = true;
                     }
                     let edit_w = ui.available_width().max(40.0);
@@ -596,7 +803,7 @@ impl RecallioApp {
                     ui.label(
                         RichText::new(self.t("review_no_deck"))
                             .size(12.0)
-                            .color(TEXT_DIM),
+                            .color(self.palette.text_dim),
                     );
                 }
                 for deck in &decks {
@@ -605,7 +812,7 @@ impl RecallioApp {
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .corner_radius(egui::CornerRadius::same(10));
                     if selected {
-                        frame = frame.fill(ACCENT_DIM);
+                        frame = frame.fill(self.palette.accent_dim);
                     }
                     let stats = self.tf(
                         "deck_stats",
@@ -615,47 +822,44 @@ impl RecallioApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(Align::Center),
-                                    |ui| {
-                                        if deck.due > 0 {
-                                            egui::Frame::default()
-                                                .fill(ACCENT)
-                                                .corner_radius(egui::CornerRadius::same(9))
-                                                .inner_margin(egui::Margin::symmetric(7, 1))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(deck.due.to_string())
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if deck.due > 0 {
+                                        egui::Frame::default()
+                                            .fill(self.palette.accent)
+                                            .corner_radius(egui::CornerRadius::same(9))
+                                            .inner_margin(egui::Margin::symmetric(7, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(deck.due.to_string())
+                                                        .size(11.0)
+                                                        .color(Color32::WHITE),
+                                                );
+                                            });
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&deck.name)
+                                                            .strong()
+                                                            .size(14.0),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(stats)
                                                             .size(11.0)
-                                                            .color(Color32::WHITE),
-                                                    );
-                                                });
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&deck.name)
-                                                                .strong()
-                                                                .size(14.0),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(stats)
-                                                                .size(11.0)
-                                                                .color(TEXT_DIM),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                });
-                                            },
-                                        );
-                                    },
-                                );
+                                                            .color(self.palette.text_dim),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                        },
+                                    );
+                                });
                             });
                         })
                         .response;
@@ -691,38 +895,153 @@ impl RecallioApp {
         }
     }
 
-    fn main_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            for (tab, key) in [
-                (Tab::Review, "tab_review"),
-                (Tab::Browse, "tab_browse"),
-                (Tab::Add, "tab_add"),
-                (Tab::Import, "tab_import"),
-                (Tab::Settings, "tab_settings"),
-            ] {
-                let selected = self.tab == tab;
-                let btn = egui::Button::new(RichText::new(self.t(key)).size(14.0))
-                    .fill(if selected { ACCENT_DIM } else { Color32::TRANSPARENT })
-                    .stroke(if selected {
-                        Stroke::new(1.0, ACCENT)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .min_size(egui::vec2(0.0, 30.0));
-                if ui.add(btn).clicked() {
-                    if tab == Tab::Review {
-                        self.refresh_current();
-                    }
-                    self.tab = tab;
-                }
-            }
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(10.0);
+    fn topbar(&mut self, ui: &mut egui::Ui) {
+        const BAR_H: f32 = 36.0;
+        let origin = ui.cursor().min;
+        let width = ui.available_width();
+        let bar_left = origin.x + 6.0;
+        let bar_top = origin.y;
+        let bar_right = origin.x + width - 6.0;
 
+        let active = self.tab;
+        let tabs = [
+            (Tab::Review, "tab_review"),
+            (Tab::Browse, "tab_browse"),
+            (Tab::Add, "tab_add"),
+            (Tab::Settings, "tab_settings"),
+        ];
+        let labels: Vec<String> = tabs
+            .iter()
+            .map(|(_, key)| self.t(key).to_string())
+            .collect();
+        let due: i64 = self.decks.iter().map(|d| d.due).sum();
+        let due_label = self.t("review_remaining").replace("{0}", &due.to_string());
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        let mut clicked_tab: Option<Tab> = None;
+        let mut window_cmd: Option<egui::ViewportCommand> = None;
+        let mut tabs_start = bar_left;
+        let mut tabs_end = bar_right;
+        let mut cluster_left = bar_right;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, BAR_H),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::same(7), self.palette.accent);
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "R",
+                    egui::FontId::proportional(15.0),
+                    Color32::WHITE,
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Recallio")
+                        .size(16.0)
+                        .strong()
+                        .color(self.palette.text),
+                );
+                ui.add_space(22.0);
+                tabs_start = ui.cursor().min.x;
+                for (i, (tab, _)) in tabs.iter().enumerate() {
+                    let selected = active == *tab;
+                    let text = if selected {
+                        RichText::new(&labels[i]).size(13.5).color(Color32::WHITE)
+                    } else {
+                        RichText::new(&labels[i])
+                            .size(13.5)
+                            .color(self.palette.text_dim)
+                    };
+                    let btn = egui::Button::new(text)
+                        .fill(if selected {
+                            self.palette.accent
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .min_size(egui::vec2(0.0, BTN_H));
+                    if ui.add(btn).clicked() && !selected {
+                        clicked_tab = Some(*tab);
+                    }
+                }
+                tabs_end = ui.cursor().min.x;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = window_button(ui, WinBtn::Close, &self.palette);
+                    cluster_left = cluster_left.min(close.rect.left());
+                    if close.clicked() {
+                        window_cmd = Some(egui::ViewportCommand::Close);
+                    }
+                    let maxb = window_button(ui, WinBtn::Max(maximized), &self.palette);
+                    cluster_left = cluster_left.min(maxb.rect.left());
+                    if maxb.clicked() {
+                        window_cmd = Some(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    let minb = window_button(ui, WinBtn::Min, &self.palette);
+                    cluster_left = cluster_left.min(minb.rect.left());
+                    if minb.clicked() {
+                        window_cmd = Some(egui::ViewportCommand::Minimized(true));
+                    }
+                    ui.add_space(10.0);
+                    if due > 0 {
+                        let chip = egui::Frame::default()
+                            .fill(self.palette.accent_dim)
+                            .corner_radius(egui::CornerRadius::same(9))
+                            .inner_margin(egui::Margin::symmetric(9, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&due_label)
+                                        .size(12.0)
+                                        .color(self.palette.accent),
+                                );
+                            });
+                        cluster_left = cluster_left.min(chip.response.rect.left());
+                    }
+                });
+            },
+        );
+        self.drag_zone(
+            ui,
+            egui::Rect::from_min_max(
+                egui::pos2(bar_left, bar_top),
+                egui::pos2((tabs_start - 8.0).max(bar_left + 24.0), bar_top + BAR_H),
+            ),
+            "bar_drag_left",
+        );
+        if tabs_end + 24.0 < cluster_left {
+            self.drag_zone(
+                ui,
+                egui::Rect::from_min_max(
+                    egui::pos2(tabs_end + 8.0, bar_top),
+                    egui::pos2(cluster_left - 8.0, bar_top + BAR_H),
+                ),
+                "bar_drag_mid",
+            );
+        }
+        if let Some(cmd) = window_cmd {
+            ui.ctx().send_viewport_cmd(cmd);
+        }
+        if let Some(tab) = clicked_tab {
+            self.confirm_wipe = false;
+            if tab == Tab::Review {
+                self.refresh_current();
+            }
+            self.tab = tab;
+        }
+    }
+
+    fn drag_zone(&self, ui: &mut egui::Ui, rect: egui::Rect, id: &str) {
+        let resp = ui.interact(rect, ui.scope_id().with(id), egui::Sense::click_and_drag());
+        if resp.is_pointer_button_down_on() && ui.ctx().input(|i| i.pointer.primary_pressed()) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
+    fn main_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
         match self.tab {
             Tab::Review => self.review_ui(ui),
             Tab::Browse => self.browse_ui(ui),
@@ -753,15 +1072,22 @@ impl RecallioApp {
             return;
         };
 
-        // Keyboard shortcuts: space = show answer / Good, 1-4 = grade.
+        // Keyboard: Space/Enter = show answer, then Good (unless disabled);
+        // 1-4 = grade; Ctrl+Z = undo the last grade.
         let mut grade_key: Option<Grade> = None;
+        let mut undo_requested = false;
         ui.input(|i| {
-            if i.key_pressed(egui::Key::Space) {
+            if i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter) {
                 if self.show_answer {
-                    grade_key = Some(Grade::Good);
+                    if self.space_grades {
+                        grade_key = Some(Grade::Good);
+                    }
                 } else {
                     self.show_answer = true;
                 }
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::Z) {
+                undo_requested = true;
             }
             if self.show_answer {
                 if i.key_pressed(egui::Key::Num1) {
@@ -784,17 +1110,45 @@ impl RecallioApp {
             "review_remaining",
             &[&self.db.count_due(deck_id, now).to_string()],
         );
+        let undo_label = self.t("undo").to_string();
+        let undo_hint = self.t("undo_hint").to_string();
+        let has_undo = self.undo.is_some();
         ui.horizontal(|ui| {
             ui.label(RichText::new(deck_name).size(17.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(remaining).size(12.0).color(TEXT_DIM));
+                ui.label(
+                    RichText::new(remaining)
+                        .size(12.0)
+                        .color(self.palette.text_dim),
+                );
+                if has_undo
+                    && icon_text_button(
+                        ui,
+                        "↶",
+                        &undo_label,
+                        None,
+                        self.palette.text,
+                        egui::vec2(0.0, BTN_H),
+                        true,
+                    )
+                    .on_hover_text(undo_hint)
+                    .clicked()
+                {
+                    undo_requested = true;
+                }
             });
         });
         ui.add_space(4.0);
 
         let show_label = self.t("show_answer").to_string();
         let show_hint = self.t("show_answer_hint").to_string();
-        let grade_hint = self.t("grade_hint").to_string();
+        let grade_hint = self
+            .t(if self.space_grades {
+                "grade_hint"
+            } else {
+                "grade_hint_no_space"
+            })
+            .to_string();
         let pronounce_label = self.t("pronounce").to_string();
         let trans_prefix = self.t("transcription_prefix").to_string();
         let grade_labels = [
@@ -810,7 +1164,7 @@ impl RecallioApp {
             (Grade::Easy, Color32::from_rgb(56, 120, 200)),
         ];
         let previews = grades.map(|(g, _)| {
-            let due = crate::srs::grade(&card, g, now).due;
+            let due = crate::srs::grade(&card, g, now, &self.srs).due;
             format_delay(due - now, self.ui_lang)
         });
 
@@ -827,8 +1181,8 @@ impl RecallioApp {
                 ui.vertical_centered(|ui| {
                     let card_w = (ui.available_width() - 32.0).clamp(280.0, 840.0);
                     egui::Frame::default()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, BORDER))
+                        .fill(self.palette.surface)
+                        .stroke(Stroke::new(1.0, self.palette.border))
                         .corner_radius(egui::CornerRadius::same(16))
                         .inner_margin(egui::Margin::same(22))
                         .show(ui, |ui| {
@@ -845,7 +1199,7 @@ impl RecallioApp {
                                         RichText::new(format!("{trans_prefix} {t}"))
                                             .monospace()
                                             .size(14.0)
-                                            .color(TEXT_DIM),
+                                            .color(self.palette.text_dim),
                                     );
                                     ui.add_space(4.0);
                                 }
@@ -855,7 +1209,17 @@ impl RecallioApp {
                                 if show_answer && has_audio {
                                     ui.add_space(10.0);
                                     ui.horizontal(|ui| {
-                                        if ui.button(pronounce_label.clone()).clicked() {
+                                        if icon_text_button(
+                                            ui,
+                                            "🔊",
+                                            &pronounce_label,
+                                            None,
+                                            self.palette.text,
+                                            egui::vec2(0.0, BTN_H),
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
                                             pronounce = true;
                                         }
                                     });
@@ -871,34 +1235,40 @@ impl RecallioApp {
                                 .size(16.0)
                                 .color(Color32::WHITE),
                         )
-                        .fill(ACCENT)
+                        .fill(self.palette.accent)
                         .corner_radius(egui::CornerRadius::same(10))
-                        .min_size(egui::vec2(w, 46.0));
+                        .min_size(egui::vec2(w, BIG_BTN_H));
                         if ui.add(btn).clicked() {
                             self.show_answer = true;
                         }
                         ui.add_space(6.0);
-                        ui.label(RichText::new(show_hint.clone()).size(12.0).color(TEXT_DIM));
+                        ui.label(
+                            RichText::new(show_hint.clone())
+                                .size(12.0)
+                                .color(self.palette.text_dim),
+                        );
                     } else {
                         ui.columns(4, |cols| {
                             for (i, (g, color)) in grades.iter().enumerate() {
                                 let text = format!("{}\n{}", grade_labels[i], previews[i]);
                                 let w = cols[i].available_width();
                                 let btn = egui::Button::new(
-                                    RichText::new(text)
-                                        .size(14.0)
-                                        .color(Color32::WHITE),
+                                    RichText::new(text).size(14.0).color(Color32::WHITE),
                                 )
                                 .fill(*color)
                                 .corner_radius(egui::CornerRadius::same(10))
-                                .min_size(egui::vec2(w, 52.0));
+                                .min_size(egui::vec2(w, BIG_BTN_H));
                                 if cols[i].add(btn).clicked() {
                                     clicked_grade = Some(*g);
                                 }
                             }
                         });
                         ui.add_space(6.0);
-                        ui.label(RichText::new(grade_hint.clone()).size(12.0).color(TEXT_DIM));
+                        ui.label(
+                            RichText::new(grade_hint.clone())
+                                .size(12.0)
+                                .color(self.palette.text_dim),
+                        );
                     }
                 });
             });
@@ -909,8 +1279,22 @@ impl RecallioApp {
         if pronounce {
             self.play_word(card.word.clone(), Lang::Auto, TtsTarget::Card(card.id));
         }
+        if undo_requested {
+            self.undo_last();
+        }
         if let Some(g) = clicked_grade.or(grade_key) {
-            let _ = self.db.apply_grade(&card, g, now_secs());
+            let snapshot = UndoGrade {
+                card_id: card.id,
+                due: card.due,
+                interval: card.interval,
+                ease: card.ease,
+                reps: card.reps,
+                lapses: card.lapses,
+                state: card.state,
+            };
+            if self.db.apply_grade(&card, g, now_secs(), &self.srs).is_ok() {
+                self.undo = Some(snapshot);
+            }
             self.refresh_current();
             self.refresh_decks();
         }
@@ -924,30 +1308,68 @@ impl RecallioApp {
             .find(|d| d.id == deck_id)
             .map(|d| d.total)
             .unwrap_or(0);
+        let empty_msg = self.tf("review_deck_empty", &[&deck_name]);
+        let hint = self.t("review_hint").to_string();
+        let done_label = self.t("review_done").to_string();
+        let start_label = self
+            .t(if self.confirm_reset_deck {
+                "reset_deck_confirm"
+            } else {
+                "start_over"
+            })
+            .to_string();
+        let start_hint = self.t("start_over_hint").to_string();
+        let confirm = self.confirm_reset_deck;
+        let mut reset_clicked = false;
         ui.add_space(50.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(self.t("review_done")).size(24.0));
+            ui.label(RichText::new(done_label).size(24.0));
             ui.add_space(8.0);
+            ui.label(
+                RichText::new(&empty_msg)
+                    .size(14.0)
+                    .color(self.palette.text_dim),
+            );
             if total == 0 {
-                ui.label(
-                    RichText::new(self.tf("review_deck_empty", &[&deck_name]))
-                        .size(14.0)
-                        .color(TEXT_DIM),
-                );
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(self.t("review_hint"))
-                        .size(12.0)
-                        .color(TEXT_DIM),
-                );
+                ui.label(RichText::new(&hint).size(12.0).color(self.palette.text_dim));
             } else {
-                ui.label(
-                    RichText::new(self.tf("review_deck_empty", &[&deck_name]))
-                        .size(14.0)
-                        .color(TEXT_DIM),
+                ui.add_space(18.0);
+                let fill = if confirm {
+                    Color32::from_rgb(198, 62, 62)
+                } else {
+                    self.palette.accent
+                };
+                let btn = icon_text_button(
+                    ui,
+                    "↺",
+                    &start_label,
+                    Some(fill),
+                    Color32::WHITE,
+                    egui::vec2(240.0, BIG_BTN_H),
+                    true,
                 );
+                if btn.on_hover_text(&start_hint).clicked() {
+                    reset_clicked = true;
+                }
             }
         });
+        if reset_clicked {
+            if confirm {
+                self.confirm_reset_deck = false;
+                match self.db.reset_deck(deck_id) {
+                    Ok(n) => {
+                        self.undo = None;
+                        self.refresh_decks();
+                        self.refresh_current();
+                        self.status = self.tf("status_deck_reset", &[&n.to_string()]);
+                    }
+                    Err(e) => self.status = self.tf("status_reset_failed", &[&e]),
+                }
+            } else {
+                self.confirm_reset_deck = true;
+            }
+        }
     }
 
     // ---- browse ----
@@ -962,34 +1384,113 @@ impl RecallioApp {
         };
 
         let deck_name = self.db.deck_name(deck_id).unwrap_or_default();
-        let stats = self.decks.iter().find(|d| d.id == deck_id).map(|d| {
-            self.tf(
-                "deck_stats",
-                &[&d.total.to_string(), &d.due.to_string()],
-            )
-        });
+        let stats = self
+            .decks
+            .iter()
+            .find(|d| d.id == deck_id)
+            .map(|d| self.tf("deck_stats", &[&d.total.to_string(), &d.due.to_string()]));
         let study_label = self.t("study").to_string();
+        let export_label = self.t("export_btn").to_string();
+        let export_hint = self.t("export_hint").to_string();
+        let reset_deck_label = self.t("reset_deck").to_string();
+        let reset_confirm_label = self.t("reset_deck_confirm").to_string();
+        let reset_deck_hint = self.t("reset_deck_hint").to_string();
         let mut study = false;
+        let mut export = false;
+        let mut reset_deck = false;
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new(deck_name).size(22.0).strong());
+                ui.label(RichText::new(deck_name.clone()).size(22.0).strong());
                 if let Some(stats) = stats {
-                    ui.label(RichText::new(stats).size(12.0).color(TEXT_DIM));
+                    ui.label(RichText::new(stats).size(12.0).color(self.palette.text_dim));
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn = egui::Button::new(
-                    RichText::new(study_label).size(14.0).color(Color32::WHITE),
-                )
-                .fill(ACCENT)
-                .corner_radius(egui::CornerRadius::same(9))
-                .min_size(egui::vec2(110.0, 34.0));
-                if ui.add(btn).clicked() {
+                let btn = icon_text_button(
+                    ui,
+                    "▶",
+                    &study_label,
+                    Some(self.palette.accent),
+                    Color32::WHITE,
+                    egui::vec2(110.0, BTN_H),
+                    true,
+                );
+                if btn.clicked() {
                     study = true;
+                }
+                if icon_text_button(
+                    ui,
+                    "⬆",
+                    &export_label,
+                    None,
+                    self.palette.text,
+                    egui::vec2(0.0, BTN_H),
+                    self.export_job.is_none(),
+                )
+                .on_hover_text(export_hint)
+                .clicked()
+                {
+                    export = true;
+                }
+                if self.confirm_reset_deck {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(reset_confirm_label).size(13.0))
+                                .fill(Color32::from_rgb(198, 62, 62)),
+                        )
+                        .clicked()
+                    {
+                        reset_deck = true;
+                    }
+                    if icon_button(ui, "✕", 13.0, true, "").clicked() {
+                        self.confirm_reset_deck = false;
+                    }
+                } else if icon_text_button(
+                    ui,
+                    "↺",
+                    &reset_deck_label,
+                    None,
+                    self.palette.text,
+                    egui::vec2(0.0, BTN_H),
+                    true,
+                )
+                .on_hover_text(reset_deck_hint)
+                .clicked()
+                {
+                    self.confirm_reset_deck = true;
+                }
+                if self.export_job.is_some() {
+                    ui.spinner();
                 }
             });
         });
+        if reset_deck {
+            self.confirm_reset_deck = false;
+            match self.db.reset_deck(deck_id) {
+                Ok(n) => {
+                    self.browse_page = 0;
+                    self.previews.clear();
+                    self.undo = None;
+                    self.refresh_decks();
+                    self.refresh_current();
+                    self.status = self.tf("status_deck_reset", &[&n.to_string()]);
+                }
+                Err(e) => {
+                    self.status = self.tf("status_reset_failed", &[&e]);
+                }
+            }
+        }
+        if export {
+            let file_name = format!("{}.apkg", deck_name);
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Anki package", &["apkg"])
+                .set_file_name(&file_name)
+                .save_file()
+            {
+                self.start_export(deck_id, path);
+            }
+        }
         if study {
             self.tab = Tab::Review;
             self.refresh_current();
@@ -998,19 +1499,36 @@ impl RecallioApp {
 
         ui.add_space(10.0);
         let search_hint = self.t("search").to_string();
+        let mut search_changed = false;
         ui.horizontal(|ui| {
-            ui.add(
+            let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text(search_hint)
                     .desired_width(320.0),
             );
-            if !self.search.is_empty() && ui.button("✕").clicked() {
+            if resp.changed() {
+                search_changed = true;
+            }
+            if !self.search.is_empty() && icon_button(ui, "✕", 13.0, true, "").clicked() {
                 self.search.clear();
+                search_changed = true;
             }
         });
+        if search_changed {
+            self.browse_page = 0;
+        }
         ui.add_space(8.0);
 
-        let cards = self.db.list_cards(deck_id, &self.search);
+        const PAGE_SIZE: usize = 50;
+        let total = self.db.count_cards_matching(deck_id, &self.search).max(0) as usize;
+        let pages = total.div_ceil(PAGE_SIZE).max(1);
+        if self.browse_page >= pages {
+            self.browse_page = pages - 1;
+        }
+        let offset = self.browse_page * PAGE_SIZE;
+        let cards = self
+            .db
+            .list_cards_page(deck_id, &self.search, PAGE_SIZE as i64, offset as i64);
         for card in &cards {
             if !self.previews.contains_key(&card.id) {
                 self.previews.insert(
@@ -1022,12 +1540,28 @@ impl RecallioApp {
                 );
             }
         }
-        let n = cards.len().to_string();
-        ui.label(
-            RichText::new(self.tf("n_cards", &[&n]))
-                .size(12.0)
-                .color(TEXT_DIM),
-        );
+        let n = total.to_string();
+        let page_label = format!("{} / {}", self.browse_page + 1, pages);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(self.tf("n_cards", &[&n]))
+                    .size(12.0)
+                    .color(self.palette.text_dim),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, "▶", 12.0, self.browse_page + 1 < pages, "").clicked() {
+                    self.browse_page += 1;
+                }
+                ui.label(
+                    RichText::new(page_label)
+                        .size(12.0)
+                        .color(self.palette.text_dim),
+                );
+                if icon_button(ui, "◀", 12.0, self.browse_page > 0, "").clicked() {
+                    self.browse_page -= 1;
+                }
+            });
+        });
         ui.add_space(4.0);
 
         if cards.is_empty() {
@@ -1036,13 +1570,14 @@ impl RecallioApp {
                 ui.label(
                     RichText::new(self.t("no_cards_in_deck"))
                         .size(14.0)
-                        .color(TEXT_DIM),
+                        .color(self.palette.text_dim),
                 );
             });
             return;
         }
 
         egui::ScrollArea::vertical()
+            .id_salt(("browse_list", self.browse_page))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1054,11 +1589,7 @@ impl RecallioApp {
 
     fn browse_row(&mut self, ui: &mut egui::Ui, card: &Card) {
         let expanded = self.expanded.contains(&card.id);
-        let (front, back) = self
-            .previews
-            .get(&card.id)
-            .cloned()
-            .unwrap_or_default();
+        let (front, back) = self.previews.get(&card.id).cloned().unwrap_or_default();
         let delete_hint = self.t("delete").to_string();
         let field_front = self.t("field_front").to_string();
         let field_back = self.t("field_back").to_string();
@@ -1072,21 +1603,14 @@ impl RecallioApp {
         let has_audio = self.card_has_audio(card);
 
         egui::Frame::default()
-            .fill(SURFACE)
+            .fill(self.palette.surface)
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let arrow = if expanded { "▾" } else { "▸" };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(arrow).size(16.0))
-                                .frame(false)
-                                .min_size(egui::vec2(22.0, 22.0)),
-                        )
-                        .clicked()
-                    {
+                    if icon_button(ui, arrow, 13.0, true, "").clicked() {
                         if expanded {
                             self.expanded.remove(&card.id);
                         } else {
@@ -1096,33 +1620,22 @@ impl RecallioApp {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(front).strong().size(15.0));
                         if !back.is_empty() {
-                            ui.label(RichText::new(back).size(13.0).color(TEXT_DIM));
+                            ui.label(RichText::new(back).size(13.0).color(self.palette.text_dim));
                         }
                         if let Some(t) = &card.transcription {
-                            ui.label(RichText::new(t).monospace().size(12.0).color(TEXT_DIM));
+                            ui.label(
+                                RichText::new(t)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(self.palette.text_dim),
+                            );
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("✕").size(14.0))
-                                    .frame(false)
-                                    .min_size(egui::vec2(22.0, 22.0)),
-                            )
-                            .on_hover_text(delete_hint)
-                            .clicked()
-                        {
+                        if icon_button(ui, "✕", 13.0, true, &delete_hint).clicked() {
                             delete = true;
                         }
-                        if has_audio
-                            && ui
-                                .add(
-                                    egui::Button::new(RichText::new("🔊").size(15.0))
-                                        .frame(false)
-                                        .min_size(egui::vec2(22.0, 22.0)),
-                                )
-                                .clicked()
-                        {
+                        if has_audio && icon_button(ui, "🔊", 14.0, true, "").clicked() {
                             play_word = true;
                         }
                     });
@@ -1131,21 +1644,50 @@ impl RecallioApp {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
-                    ui.label(RichText::new(field_front).size(11.0).color(TEXT_DIM));
+                    ui.label(
+                        RichText::new(field_front)
+                            .size(11.0)
+                            .color(self.palette.text_dim),
+                    );
                     if let Some(p) = self.render_html(ui, &card.front, 16.0, 320.0) {
                         sound = Some(p);
                     }
                     ui.add_space(8.0);
-                    ui.label(RichText::new(field_back).size(11.0).color(TEXT_DIM));
+                    ui.label(
+                        RichText::new(field_back)
+                            .size(11.0)
+                            .color(self.palette.text_dim),
+                    );
                     if let Some(p) = self.render_html(ui, &card.back, 16.0, 320.0) {
                         sound = Some(p);
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if has_audio && ui.button(pronounce_label).clicked() {
+                        if has_audio
+                            && icon_text_button(
+                                ui,
+                                "🔊",
+                                &pronounce_label,
+                                None,
+                                self.palette.text,
+                                egui::vec2(0.0, BTN_H),
+                                true,
+                            )
+                            .clicked()
+                        {
                             play_word = true;
                         }
-                        if ui.button(suggest_label).clicked() {
+                        if icon_text_button(
+                            ui,
+                            "✨",
+                            &suggest_label,
+                            None,
+                            self.palette.text,
+                            egui::vec2(0.0, BTN_H),
+                            true,
+                        )
+                        .clicked()
+                        {
                             suggest = true;
                         }
                     });
@@ -1159,7 +1701,11 @@ impl RecallioApp {
             self.play_word(card.word.clone(), Lang::Auto, TtsTarget::Card(card.id));
         }
         if suggest {
-            self.suggest_transcription(TransTarget::Card(card.id), card.word.clone(), self.default_lang);
+            self.suggest_transcription(
+                TransTarget::Card(card.id),
+                card.word.clone(),
+                self.default_lang,
+            );
         }
         if delete {
             let _ = self.db.delete_card(card.id);
@@ -1175,17 +1721,23 @@ impl RecallioApp {
     }
 
     fn add_ui(&mut self, ui: &mut egui::Ui) {
-        let Some(deck_id) = self.selected_deck else {
-            ui.add_space(40.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new(self.t("select_deck_first")).size(16.0));
-            });
-            return;
+        let deck_id = match self.selected_deck {
+            Some(id) => id,
+            None => match self.ensure_default_deck() {
+                Some(id) => id,
+                None => {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(self.t("select_deck_first")).size(16.0));
+                    });
+                    return;
+                }
+            },
         };
 
         ui.add_space(4.0);
         egui::Frame::default()
-            .fill(SURFACE)
+            .fill(self.palette.surface)
             .corner_radius(egui::CornerRadius::same(12))
             .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
@@ -1212,7 +1764,17 @@ impl RecallioApp {
 
                         ui.label(self.t("field_image"));
                         ui.horizontal(|ui| {
-                            if ui.button(self.t("add_image")).clicked() {
+                            if icon_text_button(
+                                ui,
+                                "🖼",
+                                self.t("add_image"),
+                                None,
+                                self.palette.text,
+                                egui::vec2(0.0, BTN_H),
+                                true,
+                            )
+                            .clicked()
+                            {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .add_filter(
                                         "Images",
@@ -1235,7 +1797,8 @@ impl RecallioApp {
                                         .corner_radius(egui::CornerRadius::same(6)),
                                     );
                                 }
-                                if ui.button("✕").on_hover_text(self.t("remove_image")).clicked()
+                                if icon_button(ui, "✕", 13.0, true, self.t("remove_image"))
+                                    .clicked()
                                 {
                                     self.add_image = None;
                                 }
@@ -1245,7 +1808,17 @@ impl RecallioApp {
 
                         ui.label(self.t("field_audio"));
                         ui.horizontal(|ui| {
-                            if ui.button(self.t("add_audio")).clicked() {
+                            if icon_text_button(
+                                ui,
+                                "🔊",
+                                self.t("add_audio"),
+                                None,
+                                self.palette.text,
+                                egui::vec2(0.0, BTN_H),
+                                true,
+                            )
+                            .clicked()
+                            {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .add_filter(
                                         "Audio",
@@ -1257,13 +1830,17 @@ impl RecallioApp {
                                 }
                             }
                             let generating = self.add_tts_word.is_some();
-                            if ui
-                                .add_enabled(
-                                    !generating,
-                                    egui::Button::new(self.t("generate_audio")),
-                                )
-                                .on_hover_text(self.t("generate_audio_hint"))
-                                .clicked()
+                            if icon_text_button(
+                                ui,
+                                "✨",
+                                self.t("generate_audio"),
+                                None,
+                                self.palette.text,
+                                egui::vec2(0.0, BTN_H),
+                                !generating,
+                            )
+                            .on_hover_text(self.t("generate_audio_hint"))
+                            .clicked()
                             {
                                 let word = answer_word(&self.add_word, &self.add_back);
                                 self.play_word(word, self.add_lang, TtsTarget::AddFormAttach);
@@ -1273,23 +1850,17 @@ impl RecallioApp {
                             }
                             if let Some(name) = self.add_audio.clone() {
                                 let path = self.db.data_dir.join("media").join(&name);
-                                let play = ui
-                                    .add(
-                                        egui::Button::new(RichText::new("▶").size(13.0))
-                                            .frame(false)
-                                            .min_size(egui::vec2(22.0, 22.0)),
-                                    )
-                                    .on_hover_text(name.clone())
-                                    .clicked();
+                                let play = icon_button(ui, "▶", 12.0, true, &name).clicked();
                                 if play {
                                     self.play_media(path);
                                 }
                                 ui.label(
                                     RichText::new(shorten(&name, 36))
                                         .size(12.0)
-                                        .color(TEXT_DIM),
+                                        .color(self.palette.text_dim),
                                 );
-                                if ui.button("✕").on_hover_text(self.t("remove_audio")).clicked()
+                                if icon_button(ui, "✕", 13.0, true, self.t("remove_audio"))
+                                    .clicked()
                                 {
                                     self.add_audio = None;
                                 }
@@ -1314,9 +1885,23 @@ impl RecallioApp {
                                 egui::TextEdit::singleline(&mut self.add_transcription)
                                     .desired_width(260.0),
                             );
-                            if ui.button(self.t("suggest")).clicked() {
+                            if icon_text_button(
+                                ui,
+                                "✨",
+                                self.t("suggest"),
+                                None,
+                                self.palette.text,
+                                egui::vec2(0.0, BTN_H),
+                                true,
+                            )
+                            .clicked()
+                            {
                                 let word = answer_word(&self.add_word, &self.add_back);
-                                self.suggest_transcription(TransTarget::AddForm, word, self.add_lang);
+                                self.suggest_transcription(
+                                    TransTarget::AddForm,
+                                    word,
+                                    self.add_lang,
+                                );
                             }
                         });
                         ui.end_row();
@@ -1325,22 +1910,30 @@ impl RecallioApp {
 
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(self.t("save_card"))
-                            .size(15.0)
-                            .color(Color32::WHITE),
-                    )
-                    .fill(ACCENT)
-                    .corner_radius(egui::CornerRadius::same(9))
-                    .min_size(egui::vec2(150.0, 36.0)),
-                )
-                .clicked()
+            if icon_text_button(
+                ui,
+                "💾",
+                self.t("save_card"),
+                Some(self.palette.accent),
+                Color32::WHITE,
+                egui::vec2(150.0, BTN_H),
+                true,
+            )
+            .clicked()
             {
                 self.save_card(deck_id);
             }
-            if ui.button(self.t("preview")).clicked() {
+            if icon_text_button(
+                ui,
+                "🔊",
+                self.t("preview"),
+                None,
+                self.palette.text,
+                egui::vec2(0.0, BTN_H),
+                true,
+            )
+            .clicked()
+            {
                 let word = answer_word(&self.add_word, &self.add_back);
                 self.play_word(word, self.add_lang, TtsTarget::AddFormPreview);
             }
@@ -1351,7 +1944,10 @@ impl RecallioApp {
         let mut front = self.add_front.trim().to_string();
         let raw_back = self.add_back.trim().to_string();
         let mut back = raw_back.clone();
-        if front.is_empty() && raw_back.is_empty() && self.add_image.is_none() && self.add_audio.is_none()
+        if front.is_empty()
+            && raw_back.is_empty()
+            && self.add_image.is_none()
+            && self.add_audio.is_none()
         {
             self.status = self.t("status_empty").to_string();
             return;
@@ -1455,7 +2051,10 @@ impl RecallioApp {
             .extension()
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "mp3" | "wav" | "ogg" | "flac" | "m4a" | "opus") {
+        if !matches!(
+            ext.as_str(),
+            "mp3" | "wav" | "ogg" | "flac" | "m4a" | "opus"
+        ) {
             self.status = self.tf("status_audio_failed", &[src.to_string_lossy().as_ref()]);
             return;
         }
@@ -1501,7 +2100,7 @@ impl RecallioApp {
     fn import_ui(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         egui::Frame::default()
-            .fill(SURFACE)
+            .fill(self.palette.surface)
             .corner_radius(egui::CornerRadius::same(12))
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
@@ -1526,19 +2125,16 @@ impl RecallioApp {
                 ui.add_space(12.0);
                 let importing = self.import_job.is_some();
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !importing,
-                            egui::Button::new(
-                                RichText::new(self.t("import_btn"))
-                                    .size(14.0)
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(ACCENT)
-                            .corner_radius(egui::CornerRadius::same(9))
-                            .min_size(egui::vec2(170.0, 36.0)),
-                        )
-                        .clicked()
+                    if icon_text_button(
+                        ui,
+                        "📥",
+                        self.t("import_btn"),
+                        Some(self.palette.accent),
+                        Color32::WHITE,
+                        egui::vec2(170.0, BTN_H),
+                        !importing,
+                    )
+                    .clicked()
                     {
                         let path = PathBuf::from(self.import_path.trim());
                         if path.exists() {
@@ -1552,7 +2148,7 @@ impl RecallioApp {
                         ui.label(
                             RichText::new(self.t("status_importing"))
                                 .size(12.0)
-                                .color(TEXT_DIM),
+                                .color(self.palette.text_dim),
                         );
                     }
                 });
@@ -1560,7 +2156,7 @@ impl RecallioApp {
                 ui.label(
                     RichText::new(self.t("import_help"))
                         .size(12.0)
-                        .color(TEXT_DIM),
+                        .color(self.palette.text_dim),
                 );
             });
     }
@@ -1579,104 +2175,553 @@ impl RecallioApp {
         self.status = self.t("status_importing").to_string();
     }
 
+    fn start_export(&mut self, deck_id: i64, path: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        let data_dir = self.db.data_dir.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<usize, String> {
+                let db = Db::open(&data_dir)?;
+                anki::export_apkg(&db, deck_id, &path)
+            })();
+            let _ = tx.send(res);
+        });
+        self.export_job = Some(rx);
+        self.status = self.t("status_exporting").to_string();
+    }
+
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        egui::Frame::default()
-            .fill(SURFACE)
-            .corner_radius(egui::CornerRadius::same(12))
-            .inner_margin(egui::Margin::same(18))
+        egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width().min(680.0));
-                egui::Grid::new("settings_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 12.0])
+                ui.add_space(6.0);
+                egui::Frame::default()
+                    .fill(self.palette.surface)
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(18))
                     .show(ui, |ui| {
-                        ui.label(self.t("ui_language"));
-                        egui::ComboBox::from_id_salt("ui_lang")
-                            .selected_text(self.ui_lang.label())
-                            .show_ui(ui, |ui| {
-                                for l in UiLang::ALL {
-                                    ui.selectable_value(&mut self.ui_lang, *l, l.label());
-                                }
-                            });
-                        ui.end_row();
+                        ui.set_width(ui.available_width().min(680.0));
+                        egui::Grid::new("settings_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 12.0])
+                            .show(ui, |ui| {
+                                ui.label(self.t("ui_language"));
+                                egui::ComboBox::from_id_salt("ui_lang")
+                                    .selected_text(self.ui_lang.label())
+                                    .show_ui(ui, |ui| {
+                                        for l in UiLang::ALL {
+                                            ui.selectable_value(&mut self.ui_lang, *l, l.label());
+                                        }
+                                    });
+                                ui.end_row();
 
-                        ui.label(self.t("default_language"));
-                        language_combo(ui, &mut self.default_lang, self.ui_lang);
-                        ui.end_row();
+                                ui.label(self.t("default_language"));
+                                language_combo(ui, &mut self.default_lang, self.ui_lang);
+                                ui.end_row();
 
-                        ui.label(self.t("tts_mode"));
-                        egui::ComboBox::from_id_salt("tts_mode")
-                            .selected_text(tts_label(self.ui_lang, self.tts_mode))
-                            .show_ui(ui, |ui| {
-                                for m in [TtsMode::Both, TtsMode::OnlineOnly, TtsMode::EspeakOnly] {
-                                    ui.selectable_value(&mut self.tts_mode, m, tts_label(self.ui_lang, m));
+                                ui.label(self.t("tts_mode"));
+                                egui::ComboBox::from_id_salt("tts_mode")
+                                    .selected_text(tts_label(self.ui_lang, self.tts_mode))
+                                    .show_ui(ui, |ui| {
+                                        for m in [
+                                            TtsMode::Both,
+                                            TtsMode::OnlineOnly,
+                                            TtsMode::EspeakOnly,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.tts_mode,
+                                                m,
+                                                tts_label(self.ui_lang, m),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                let theme_labels: Vec<&'static str> =
+                                    Theme::ALL.iter().map(|t| self.t(t.label_key())).collect();
+                                let mut theme_changed = false;
+                                ui.label(self.t("theme"));
+                                egui::ComboBox::from_id_salt("theme")
+                                    .selected_text(self.t(self.theme.label_key()))
+                                    .show_ui(ui, |ui| {
+                                        for (i, t) in Theme::ALL.iter().enumerate() {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.theme,
+                                                    *t,
+                                                    theme_labels[i],
+                                                )
+                                                .changed()
+                                            {
+                                                theme_changed = true;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+                                if theme_changed {
+                                    self.palette = self.theme.palette();
+                                    install_theme(ui.ctx(), self.theme);
+                                    let _ = self.db.set_setting("theme", self.theme.code());
                                 }
+
+                                ui.label(self.t("space_action"));
+                                let space_labels =
+                                    [self.t("space_grades_on"), self.t("space_grades_off")];
+                                let mut space_choice = if self.space_grades { 0 } else { 1 };
+                                egui::ComboBox::from_id_salt("space_action")
+                                    .selected_text(space_labels[space_choice])
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut space_choice, 0, space_labels[0]);
+                                        ui.selectable_value(&mut space_choice, 1, space_labels[1]);
+                                    });
+                                self.space_grades = space_choice == 0;
+                                ui.end_row();
+
+                                ui.label(RichText::new(self.t("srs_title")).strong());
+                                ui.label(
+                                    RichText::new(self.t("srs_help"))
+                                        .size(11.0)
+                                        .color(self.palette.text_dim),
+                                );
+                                ui.end_row();
+
+                                ui.label(self.t("srs_again"));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.srs.again_min)
+                                        .range(1..=1440)
+                                        .speed(1.0),
+                                );
+                                ui.end_row();
+
+                                ui.label(self.t("srs_hard"));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.srs.hard_min)
+                                        .range(1..=100_000)
+                                        .speed(10.0),
+                                );
+                                ui.end_row();
+
+                                ui.label(self.t("srs_good1"));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.srs.good1_days)
+                                        .range(1..=3650)
+                                        .speed(1.0),
+                                );
+                                ui.end_row();
+
+                                ui.label(self.t("srs_good2"));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.srs.good2_days)
+                                        .range(1..=3650)
+                                        .speed(1.0),
+                                );
+                                ui.end_row();
+
+                                ui.label(self.t("srs_easy"));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.srs.easy_days)
+                                        .range(1..=3650)
+                                        .speed(1.0),
+                                );
+                                ui.end_row();
                             });
-                        ui.end_row();
+
+                        ui.add_space(16.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(self.t("save_settings"))
+                                        .size(14.0)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(self.palette.accent)
+                                .corner_radius(egui::CornerRadius::same(9))
+                                .min_size(egui::vec2(180.0, BTN_H)),
+                            )
+                            .clicked()
+                        {
+                            let _ = self
+                                .db
+                                .set_setting("default_lang", self.default_lang.code());
+                            let _ = self.db.set_setting("tts_mode", self.tts_mode.code());
+                            let _ = self.db.set_setting("ui_lang", self.ui_lang.code());
+                            let _ = self.db.set_setting("theme", self.theme.code());
+                            let _ = self.db.set_setting(
+                                "space_grades",
+                                if self.space_grades { "1" } else { "0" },
+                            );
+                            self.srs.save(|k, v| self.db.set_setting(k, v));
+                            self.palette = self.theme.palette();
+                            install_theme(ui.ctx(), self.theme);
+                            self.status = self.t("status_settings_saved").to_string();
+                        }
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(self.t("settings_help"))
+                                .size(12.0)
+                                .color(self.palette.text_dim),
+                        );
+
+                        ui.add_space(18.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(self.t("data_title")).size(15.0).strong());
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                self.t("data_dir_label"),
+                                self.db.data_dir.display()
+                            ))
+                            .size(11.0)
+                            .monospace()
+                            .color(self.palette.text_dim),
+                        );
+                        ui.add_space(8.0);
+                        let wipe_label = if self.confirm_wipe {
+                            self.t("delete_all_confirm")
+                        } else {
+                            self.t("delete_all")
+                        };
+                        let wipe_fill = if self.confirm_wipe {
+                            Color32::from_rgb(198, 62, 62)
+                        } else {
+                            Color32::from_rgb(96, 34, 34)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(wipe_label).size(14.0).color(Color32::WHITE),
+                                )
+                                .fill(wipe_fill)
+                                .corner_radius(egui::CornerRadius::same(9))
+                                .min_size(egui::vec2(240.0, BTN_H)),
+                            )
+                            .clicked()
+                        {
+                            if self.confirm_wipe {
+                                self.confirm_wipe = false;
+                                match self.db.wipe() {
+                                    Ok(()) => {
+                                        self.undo = None;
+                                        self.current = None;
+                                        self.selected_deck = None;
+                                        self.expanded.clear();
+                                        self.previews.clear();
+                                        self.textures.clear();
+                                        self.refresh_decks();
+                                        self.refresh_current();
+                                        self.status = self.t("status_all_deleted").to_string();
+                                    }
+                                    Err(e) => {
+                                        self.status = self.tf("status_wipe_failed", &[&e]);
+                                    }
+                                }
+                            } else {
+                                self.confirm_wipe = true;
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(self.t("delete_all_hint"))
+                                .size(11.0)
+                                .color(self.palette.text_dim),
+                        );
                     });
-
-                ui.add_space(16.0);
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(self.t("save_settings"))
-                                .size(14.0)
-                                .color(Color32::WHITE),
-                        )
-                        .fill(ACCENT)
-                        .corner_radius(egui::CornerRadius::same(9))
-                        .min_size(egui::vec2(180.0, 34.0)),
-                    )
-                    .clicked()
-                {
-                    let _ = self.db.set_setting("default_lang", self.default_lang.code());
-                    let _ = self.db.set_setting("tts_mode", self.tts_mode.code());
-                    let _ = self.db.set_setting("ui_lang", self.ui_lang.code());
-                    self.status = self.t("status_settings_saved").to_string();
-                }
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new(self.t("settings_help"))
-                        .size(12.0)
-                        .color(TEXT_DIM),
-                );
             });
     }
 }
 
-fn install_theme(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Dark);
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
-        style.visuals = egui::Visuals::dark();
-        let v = &mut style.visuals;
-        v.panel_fill = BG;
-        v.window_fill = SURFACE;
-        v.extreme_bg_color = Color32::from_rgb(16, 17, 21);
-        v.faint_bg_color = Color32::from_rgb(28, 31, 38);
-        v.selection.bg_fill = ACCENT_DIM;
-        v.selection.stroke = Stroke::new(1.0, ACCENT);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WinBtn {
+    Min,
+    Max(bool),
+    Close,
+}
 
-        v.widgets.noninteractive.bg_fill = SURFACE;
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_DIM);
-        v.widgets.inactive.bg_fill = SURFACE;
-        v.widgets.inactive.weak_bg_fill = SURFACE;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(226, 229, 235));
-        v.widgets.hovered.bg_fill = Color32::from_rgb(42, 46, 56);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(42, 46, 56);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-        v.widgets.active.bg_fill = ACCENT_DIM;
-        v.widgets.active.weak_bg_fill = ACCENT_DIM;
-        v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-        v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+fn window_button(ui: &mut egui::Ui, kind: WinBtn, p: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(38.0, 28.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let is_close = matches!(kind, WinBtn::Close);
+    let painter = ui.painter();
+    if hovered {
+        let bg = if is_close {
+            Color32::from_rgb(198, 62, 62)
+        } else {
+            p.hover
+        };
+        painter.rect_filled(rect, egui::CornerRadius::same(7), bg);
+    }
+    let color = if hovered && is_close {
+        Color32::WHITE
+    } else if hovered {
+        p.text
+    } else {
+        p.text_dim
+    };
+    let stroke = Stroke::new(1.3, color);
+    let c = rect.center();
+    match kind {
+        WinBtn::Min => {
+            painter.hline(c.x - 6.0..=c.x + 6.0, c.y, stroke);
+        }
+        WinBtn::Max(maximized) => {
+            if maximized {
+                let back = egui::Rect::from_min_max(
+                    egui::pos2(c.x - 5.0, c.y - 5.5),
+                    egui::pos2(c.x + 2.5, c.y + 2.0),
+                );
+                let front = egui::Rect::from_min_max(
+                    egui::pos2(c.x - 2.0, c.y - 1.5),
+                    egui::pos2(c.x + 5.5, c.y + 6.0),
+                );
+                painter.rect_stroke(
+                    front,
+                    egui::CornerRadius::same(1),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                painter.rect_stroke(
+                    back,
+                    egui::CornerRadius::same(1),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                let r = egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0));
+                painter.rect_stroke(
+                    r,
+                    egui::CornerRadius::same(1),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        WinBtn::Close => {
+            let r = 5.5;
+            painter.line_segment(
+                [egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + r, c.y - r), egui::pos2(c.x - r, c.y + r)],
+                stroke,
+            );
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Single height for every regular button in the app.
+pub const BTN_H: f32 = 32.0;
+/// Height of the large action buttons (review grades, "show answer").
+pub const BIG_BTN_H: f32 = 48.0;
+
+/// Square button with a single centered glyph (play, delete, arrows...).
+fn icon_button(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    glyph_size: f32,
+    enabled: bool,
+    tip: &str,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(BTN_H, BTN_H), sense);
+    let style = ui.style();
+    let vis = style.interact(&resp);
+    if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(8), vis.bg_fill);
+    }
+    let color = if enabled {
+        vis.fg_stroke.color
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let galley = ui.painter().layout_no_wrap(
+        glyph.to_owned(),
+        egui::FontId::proportional(glyph_size),
+        color,
+    );
+    let pos = rect.center() - galley.size() / 2.0;
+    ui.painter().galley(pos, galley, color);
+    let resp = resp.on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    });
+    if tip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tip)
+    }
+}
+
+/// Button with an icon glyph optically centered next to the label, so symbols
+/// do not sit on the text baseline and look offset.
+#[allow(clippy::too_many_arguments)]
+fn icon_text_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    text: &str,
+    fill: Option<Color32>,
+    text_color: Color32,
+    min_size: egui::Vec2,
+    enabled: bool,
+) -> egui::Response {
+    const GAP: f32 = 7.0;
+    const PAD_X: f32 = 12.0;
+    let color = if enabled {
+        text_color
+    } else {
+        text_color.gamma_multiply(0.45)
+    };
+    let text_galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(14.0), color);
+    let icon_galley =
+        ui.painter()
+            .layout_no_wrap(icon.to_owned(), egui::FontId::proportional(12.0), color);
+    let icon_w = icon_galley.size().x;
+    let content_w = icon_w + GAP + text_galley.size().x;
+    let desired = egui::vec2(
+        (content_w + PAD_X * 2.0).max(min_size.x),
+        min_size.y.max(BTN_H),
+    );
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let style = ui.style();
+    let hovered = enabled && resp.hovered();
+    let (bg, stroke) = match fill {
+        Some(f) => {
+            let f = if hovered { f.linear_multiply(1.12) } else { f };
+            (f, egui::Stroke::NONE)
+        }
+        None => {
+            let w = if hovered {
+                style.visuals.widgets.hovered
+            } else {
+                style.visuals.widgets.inactive
+            };
+            (w.weak_bg_fill, w.bg_stroke)
+        }
+    };
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(9),
+        bg,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let center = rect.center();
+    let left = center.x - content_w / 2.0;
+    ui.painter().galley(
+        egui::pos2(left, center.y - icon_galley.size().y / 2.0),
+        icon_galley,
+        color,
+    );
+    ui.painter().galley(
+        egui::pos2(left + icon_w + GAP, center.y - text_galley.size().y / 2.0),
+        text_galley,
+        color,
+    );
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// The window is borderless, so edge resizing is reimplemented by hand.
+fn handle_window_resize(ctx: &egui::Context) {
+    use egui::viewport::ResizeDirection as Dir;
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let Some(pos) = ctx.pointer_hover_pos() else {
+        return;
+    };
+    let screen = ctx.viewport_rect();
+    const M: f32 = 6.0;
+    let l = pos.x <= screen.left() + M;
+    let r = pos.x >= screen.right() - M;
+    let t = pos.y <= screen.top() + M;
+    let b = pos.y >= screen.bottom() - M;
+    let dir = match (l, r, t, b) {
+        (true, _, true, _) => Some(Dir::NorthWest),
+        (_, true, true, _) => Some(Dir::NorthEast),
+        (true, _, _, true) => Some(Dir::SouthWest),
+        (_, true, _, true) => Some(Dir::SouthEast),
+        (true, _, _, _) => Some(Dir::West),
+        (_, true, _, _) => Some(Dir::East),
+        (_, _, true, _) => Some(Dir::North),
+        (_, _, _, true) => Some(Dir::South),
+        _ => None,
+    };
+    let Some(dir) = dir else {
+        return;
+    };
+    let icon = match dir {
+        Dir::North | Dir::South => egui::CursorIcon::ResizeVertical,
+        Dir::East | Dir::West => egui::CursorIcon::ResizeHorizontal,
+        Dir::NorthEast | Dir::SouthWest => egui::CursorIcon::ResizeNeSw,
+        Dir::NorthWest | Dir::SouthEast => egui::CursorIcon::ResizeNwSe,
+    };
+    ctx.set_cursor_icon(icon);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
+fn install_theme(ctx: &egui::Context, theme: Theme) {
+    let p = theme.palette();
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.all_styles_mut(|style| {
+        style.visuals = if theme == Theme::Light {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        };
+        let v = &mut style.visuals;
+        v.override_text_color = Some(p.text);
+        v.panel_fill = p.bg;
+        v.window_fill = p.surface;
+        v.extreme_bg_color = p.extreme_bg;
+        v.faint_bg_color = p.faint_bg;
+        v.selection.bg_fill = p.accent_dim;
+        v.selection.stroke = Stroke::new(1.0, p.accent);
+
+        v.widgets.noninteractive.bg_fill = p.surface;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_dim);
+        v.widgets.inactive.bg_fill = p.surface;
+        v.widgets.inactive.weak_bg_fill = p.surface;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
+        v.widgets.hovered.bg_fill = p.hover;
+        v.widgets.hovered.weak_bg_fill = p.hover;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
+        v.widgets.active.bg_fill = p.accent_dim;
+        v.widgets.active.weak_bg_fill = p.accent_dim;
+        v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
         v.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
         v.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
         v.widgets.active.corner_radius = egui::CornerRadius::same(8);
 
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        // Every regular button gets the same height regardless of its text size.
+        style.spacing.interact_size = egui::vec2(40.0, BTN_H);
         style
             .text_styles
             .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
@@ -1727,7 +2772,11 @@ fn shorten(s: &str, max_chars: usize) -> String {
 fn format_delay(secs: i64, lang: UiLang) -> String {
     let ru = lang == UiLang::Ru;
     if secs <= 0 {
-        return if ru { "сейчас".into() } else { "now".into() };
+        return if ru {
+            "сейчас".into()
+        } else {
+            "now".into()
+        };
     }
     let days = secs / 86_400;
     if days >= 365 {
@@ -1769,5 +2818,190 @@ fn answer_word(explicit: &str, back: &str) -> String {
         w.to_string()
     } else {
         back.trim().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db() -> (Db, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "recallio_ui_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Db::open(&dir).unwrap(), dir)
+    }
+
+    #[test]
+    fn every_tab_renders_without_panic() {
+        let (db, dir) = temp_db();
+        db.get_or_create_deck("Deck").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = RecallioApp::with_ctx(&ctx, db);
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 800.0),
+        ));
+        for tab in [
+            Tab::Review,
+            Tab::Browse,
+            Tab::Add,
+            Tab::Import,
+            Tab::Settings,
+        ] {
+            app.tab = tab;
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                app.main_panel(ui);
+            });
+            out.textures_delta.clear();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn topbar_frame(
+        ctx: &egui::Context,
+        app: &mut RecallioApp,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 780.0),
+        ));
+        input.time = Some(time);
+        input.events = events;
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::Panel::top("topbar")
+                .frame(
+                    egui::Frame::default()
+                        .fill(app.palette.surface)
+                        .inner_margin(egui::Margin::symmetric(14, 7)),
+                )
+                .show(ui, |ui| {
+                    app.topbar(ui);
+                });
+        });
+        let cmds = out
+            .viewport_output
+            .values()
+            .flat_map(|v| v.commands.iter().cloned())
+            .collect();
+        out.textures_delta.clear();
+        cmds
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        app: &mut RecallioApp,
+        pos: egui::Pos2,
+        t0: f64,
+    ) -> Vec<egui::ViewportCommand> {
+        let mut cmds = topbar_frame(ctx, app, vec![egui::Event::PointerMoved(pos)], t0);
+        cmds.extend(topbar_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            t0 + 0.05,
+        ));
+        cmds.extend(topbar_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            t0 + 0.1,
+        ));
+        cmds
+    }
+
+    #[test]
+    fn window_buttons_emit_viewport_commands() {
+        let (db, dir) = temp_db();
+        let ctx = egui::Context::default();
+        let mut app = RecallioApp::with_ctx(&ctx, db);
+        let y = 7.0 + 18.0;
+        // Close [1148..1186], Max [1102..1140], Min [1056..1094] for a 1200pt bar.
+        let cmds = click_at(&ctx, &mut app, egui::pos2(1167.0, y), 0.0);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Close)),
+            "close click should emit Close, got {cmds:?}"
+        );
+        let cmds = click_at(&ctx, &mut app, egui::pos2(1121.0, y), 1.0);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Maximized(true))),
+            "max click should emit Maximized(true), got {cmds:?}"
+        );
+        let cmds = click_at(&ctx, &mut app, egui::pos2(1075.0, y), 2.0);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Minimized(true))),
+            "min click should emit Minimized(true), got {cmds:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brand_area_starts_window_drag() {
+        let (db, dir) = temp_db();
+        let ctx = egui::Context::default();
+        let mut app = RecallioApp::with_ctx(&ctx, db);
+        let pos = egui::pos2(60.0, 25.0);
+        let mut cmds = topbar_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)], 0.0);
+        cmds.extend(topbar_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.05,
+        ));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, egui::ViewportCommand::StartDrag)),
+            "pressing the brand area should start window drag, got {cmds:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_tab_creates_default_deck_when_empty() {
+        let (db, dir) = temp_db();
+        let ctx = egui::Context::default();
+        let mut app = RecallioApp::with_ctx(&ctx, db);
+        assert!(app.decks.is_empty());
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 780.0),
+        ));
+        let mut out = ctx.run_ui(input, |ui| {
+            app.add_ui(ui);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.decks.len(), 1);
+        assert_eq!(app.selected_deck, Some(app.decks[0].id));
+        assert_eq!(app.decks[0].name, "Мои карточки");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

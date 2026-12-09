@@ -24,8 +24,9 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_inner_size([1200.0, 780.0])
+            .with_min_inner_size([1000.0, 640.0])
+            .with_decorations(false),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

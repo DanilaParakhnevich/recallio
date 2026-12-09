@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{Card, CardState, Deck, Grade};
-use crate::srs::{self, SrsUpdate};
+use crate::srs::{self, SrsConfig, SrsUpdate};
 
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -117,6 +117,27 @@ impl Db {
         Ok(())
     }
 
+    /// Remove every deck, card, cached transcription and media/audio file.
+    /// Settings are kept so the UI keeps its language and theme.
+    pub fn wipe(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch("DELETE FROM cards; DELETE FROM decks; DELETE FROM trans_cache;")
+            .map_err(|e| e.to_string())?;
+        for sub in ["media", "audio"] {
+            let dir = self.data_dir.join(sub);
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn deck_name(&self, id: i64) -> Option<String> {
         self.conn
             .query_row("SELECT name FROM decks WHERE id = ?1", params![id], |r| {
@@ -167,7 +188,11 @@ impl Db {
 
     pub fn get_card(&self, id: i64) -> Option<Card> {
         self.conn
-            .query_row("SELECT * FROM cards WHERE id = ?1", params![id], row_to_card)
+            .query_row(
+                "SELECT * FROM cards WHERE id = ?1",
+                params![id],
+                row_to_card,
+            )
             .optional()
             .ok()
             .flatten()
@@ -207,6 +232,50 @@ impl Db {
         }
     }
 
+    pub fn count_cards_matching(&self, deck_id: i64, search: &str) -> i64 {
+        let sql = if search.trim().is_empty() {
+            "SELECT COUNT(*) FROM cards WHERE deck_id = ?1"
+        } else {
+            "SELECT COUNT(*) FROM cards WHERE deck_id = ?1 AND (front LIKE ?2 OR back LIKE ?2 OR word LIKE ?2)"
+        };
+        let like = format!("%{}%", search.trim());
+        let res = if search.trim().is_empty() {
+            self.conn.query_row(sql, params![deck_id], |r| r.get(0))
+        } else {
+            self.conn
+                .query_row(sql, params![deck_id, like], |r| r.get(0))
+        };
+        res.unwrap_or(0)
+    }
+
+    pub fn list_cards_page(
+        &self,
+        deck_id: i64,
+        search: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Vec<Card> {
+        let sql = if search.trim().is_empty() {
+            "SELECT * FROM cards WHERE deck_id = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3".to_string()
+        } else {
+            "SELECT * FROM cards WHERE deck_id = ?1 AND (front LIKE ?2 OR back LIKE ?2 OR word LIKE ?2) ORDER BY id DESC LIMIT ?3 OFFSET ?4".to_string()
+        };
+        let mut stmt = match self.conn.prepare(&sql) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let like = format!("%{}%", search.trim());
+        let rows = if search.trim().is_empty() {
+            stmt.query_map(params![deck_id, limit, offset], row_to_card)
+        } else {
+            stmt.query_map(params![deck_id, like, limit, offset], row_to_card)
+        };
+        match rows {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     pub fn count_due(&self, deck_id: i64, now: i64) -> i64 {
         self.conn
             .query_row(
@@ -217,8 +286,14 @@ impl Db {
             .unwrap_or(0)
     }
 
-    pub fn apply_grade(&self, card: &Card, g: Grade, now: i64) -> Result<SrsUpdate, String> {
-        let u = srs::grade(card, g, now);
+    pub fn apply_grade(
+        &self,
+        card: &Card,
+        g: Grade,
+        now: i64,
+        cfg: &SrsConfig,
+    ) -> Result<SrsUpdate, String> {
+        let u = srs::grade(card, g, now, cfg);
         self.conn
             .execute(
                 "UPDATE cards SET due = ?1, interval = ?2, ease = ?3, reps = ?4, lapses = ?5, state = ?6 WHERE id = ?7",
@@ -246,6 +321,29 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Reset a card's scheduling so it can be reviewed from scratch now.
+    pub fn reset_card(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE cards SET due = ?1, interval = 0, ease = 2.5, reps = 0,
+                 lapses = 0, state = 0 WHERE id = ?2",
+                params![crate::models::now_secs(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Reset every card of a deck; returns how many cards were reset.
+    pub fn reset_deck(&self, deck_id: i64) -> Result<usize, String> {
+        self.conn
+            .execute(
+                "UPDATE cards SET due = ?1, interval = 0, ease = 2.5, reps = 0,
+                 lapses = 0, state = 0 WHERE deck_id = ?2",
+                params![crate::models::now_secs(), deck_id],
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub fn set_transcription(&self, id: i64, transcription: &str) -> Result<(), String> {
