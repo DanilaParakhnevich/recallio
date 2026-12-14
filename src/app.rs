@@ -10,6 +10,7 @@ use crate::db::Db;
 use crate::i18n::{self, UiLang};
 use crate::lang::Lang;
 use crate::models::{now_secs, Card, CardState, Deck, Grade};
+use crate::platform::{self, FileKind};
 use crate::richtext::{self, Segment};
 use crate::srs::SrsConfig;
 use crate::tts::{self, TtsMode};
@@ -155,6 +156,7 @@ pub struct RecallioApp {
     import_job: Option<mpsc::Receiver<Result<ImportResult, String>>>,
     // export
     export_job: Option<mpsc::Receiver<Result<usize, String>>>,
+    export_path: Option<PathBuf>,
 
     // browse
     search: String,
@@ -244,6 +246,7 @@ impl RecallioApp {
             import_path: String::new(),
             import_job: None,
             export_job: None,
+            export_path: None,
             search: String::new(),
             browse_page: 0,
             expanded: HashSet::new(),
@@ -565,15 +568,21 @@ impl RecallioApp {
         if let Some(rx) = self.export_job.take() {
             match rx.try_recv() {
                 Ok(Ok(n)) => {
+                    if let Some(path) = self.export_path.take() {
+                        platform::finish_save(&path);
+                    }
                     self.status = self.tf("status_exported", &[&n.to_string()]);
                 }
                 Ok(Err(e)) => {
+                    self.export_path = None;
                     self.status = self.tf("status_export_failed", &[&e]);
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.export_job = Some(rx);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.export_path = None;
+                }
             }
         }
     }
@@ -674,7 +683,9 @@ impl RecallioApp {
 impl eframe::App for RecallioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        handle_window_resize(&ctx);
+        if platform::has_window_chrome() {
+            handle_window_resize(&ctx);
+        }
         let busy = self.trans_job.is_some()
             || self.tts_job.is_some()
             || self.import_job.is_some()
@@ -704,19 +715,30 @@ impl eframe::App for RecallioApp {
                 self.topbar(ui);
             });
 
-        egui::Panel::left("sidebar_v2")
-            .resizable(true)
-            .default_size(250.0)
-            .min_size(190.0)
-            .max_size(340.0)
-            .frame(
-                egui::Frame::default()
-                    .fill(self.palette.sidebar)
-                    .inner_margin(egui::Margin::symmetric(12, 10)),
-            )
-            .show(ui, |ui| {
-                self.sidebar(ui);
-            });
+        let sidebar_frame = egui::Frame::default()
+            .fill(self.palette.sidebar)
+            .inner_margin(egui::Margin::symmetric(12, 10));
+        if platform::compact_layout() {
+            egui::Panel::top("sidebar_v2")
+                .resizable(true)
+                .default_size(150.0)
+                .min_size(92.0)
+                .max_size(280.0)
+                .frame(sidebar_frame)
+                .show(ui, |ui| {
+                    self.sidebar(ui);
+                });
+        } else {
+            egui::Panel::left("sidebar_v2")
+                .resizable(true)
+                .default_size(250.0)
+                .min_size(190.0)
+                .max_size(340.0)
+                .frame(sidebar_frame)
+                .show(ui, |ui| {
+                    self.sidebar(ui);
+                });
+        }
 
         egui::CentralPanel::default_margins().show(ui, |ui| {
             self.main_panel(ui);
@@ -896,6 +918,10 @@ impl RecallioApp {
     }
 
     fn topbar(&mut self, ui: &mut egui::Ui) {
+        if platform::compact_layout() {
+            self.topbar_compact(ui);
+            return;
+        }
         const BAR_H: f32 = 36.0;
         let origin = ui.cursor().min;
         let width = ui.available_width();
@@ -1033,7 +1059,75 @@ impl RecallioApp {
         }
     }
 
+    fn topbar_compact(&mut self, ui: &mut egui::Ui) {
+        const BAR_H: f32 = 36.0;
+        let active = self.tab;
+        let tabs = [
+            (Tab::Review, "tab_review"),
+            (Tab::Browse, "tab_browse"),
+            (Tab::Add, "tab_add"),
+            (Tab::Settings, "tab_settings"),
+        ];
+        let mut clicked_tab: Option<Tab> = None;
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), BAR_H),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::same(7), self.palette.accent);
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "R",
+                    egui::FontId::proportional(15.0),
+                    Color32::WHITE,
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("topbar_tabs")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (tab, key) in tabs {
+                                let selected = active == tab;
+                                let label = self.t(key).to_string();
+                                let text = if selected {
+                                    RichText::new(label).size(13.5).color(Color32::WHITE)
+                                } else {
+                                    RichText::new(label).size(13.5).color(self.palette.text_dim)
+                                };
+                                let btn = egui::Button::new(text)
+                                    .fill(if selected {
+                                        self.palette.accent
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                    .min_size(egui::vec2(0.0, BTN_H));
+                                if ui.add(btn).clicked() && !selected {
+                                    clicked_tab = Some(tab);
+                                }
+                            }
+                        });
+                    });
+            },
+        );
+        if let Some(tab) = clicked_tab {
+            self.confirm_wipe = false;
+            if tab == Tab::Review {
+                self.refresh_current();
+            }
+            self.tab = tab;
+        }
+    }
+
     fn drag_zone(&self, ui: &mut egui::Ui, rect: egui::Rect, id: &str) {
+        if !platform::has_window_chrome() {
+            return;
+        }
         let resp = ui.interact(rect, ui.scope_id().with(id), egui::Sense::click_and_drag());
         if resp.is_pointer_button_down_on() && ui.ctx().input(|i| i.pointer.primary_pressed()) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -1252,8 +1346,13 @@ impl RecallioApp {
                             for (i, (g, color)) in grades.iter().enumerate() {
                                 let text = format!("{}\n{}", grade_labels[i], previews[i]);
                                 let w = cols[i].available_width();
+                                let font_size = if platform::compact_layout() {
+                                    12.0
+                                } else {
+                                    14.0
+                                };
                                 let btn = egui::Button::new(
-                                    RichText::new(text).size(14.0).color(Color32::WHITE),
+                                    RichText::new(text).size(font_size).color(Color32::WHITE),
                                 )
                                 .fill(*color)
                                 .corner_radius(egui::CornerRadius::same(10))
@@ -1483,11 +1582,7 @@ impl RecallioApp {
         }
         if export {
             let file_name = format!("{}.apkg", deck_name);
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Anki package", &["apkg"])
-                .set_file_name(&file_name)
-                .save_file()
-            {
+            if let Some(path) = platform::save_file(&file_name, FileKind::Package) {
                 self.start_export(deck_id, path);
             }
         }
@@ -1504,7 +1599,7 @@ impl RecallioApp {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text(search_hint)
-                    .desired_width(320.0),
+                    .desired_width((ui.available_width() - 44.0).clamp(120.0, 320.0)),
             );
             if resp.changed() {
                 search_changed = true;
@@ -1763,7 +1858,7 @@ impl RecallioApp {
                         ui.end_row();
 
                         ui.label(self.t("field_image"));
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if icon_text_button(
                                 ui,
                                 "🖼",
@@ -1775,13 +1870,7 @@ impl RecallioApp {
                             )
                             .clicked()
                             {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter(
-                                        "Images",
-                                        &["png", "jpg", "jpeg", "gif", "webp", "bmp"],
-                                    )
-                                    .pick_file()
-                                {
+                                if let Some(path) = platform::pick_file(FileKind::Image) {
                                     self.attach_image(&path);
                                 }
                             }
@@ -1807,7 +1896,7 @@ impl RecallioApp {
                         ui.end_row();
 
                         ui.label(self.t("field_audio"));
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if icon_text_button(
                                 ui,
                                 "🔊",
@@ -1819,13 +1908,7 @@ impl RecallioApp {
                             )
                             .clicked()
                             {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter(
-                                        "Audio",
-                                        &["mp3", "wav", "ogg", "flac", "m4a", "opus"],
-                                    )
-                                    .pick_file()
-                                {
+                                if let Some(path) = platform::pick_file(FileKind::Audio) {
                                     self.attach_audio(&path);
                                 }
                             }
@@ -1880,7 +1963,7 @@ impl RecallioApp {
                         ui.end_row();
 
                         ui.label(self.t("transcription"));
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.add_transcription)
                                     .desired_width(260.0),
@@ -2111,13 +2194,10 @@ impl RecallioApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.import_path)
                             .hint_text("C:\\path\\to\\deck.apkg")
-                            .desired_width(400.0),
+                            .desired_width((ui.available_width() - 110.0).clamp(100.0, 400.0)),
                     );
                     if ui.button(self.t("browse")).clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Anki package", &["apkg"])
-                            .pick_file()
-                        {
+                        if let Some(path) = platform::pick_file(FileKind::Package) {
                             self.import_path = path.to_string_lossy().to_string();
                         }
                     }
@@ -2178,6 +2258,7 @@ impl RecallioApp {
     fn start_export(&mut self, deck_id: i64, path: PathBuf) {
         let (tx, rx) = mpsc::channel();
         let data_dir = self.db.data_dir.clone();
+        let export_path = path.clone();
         std::thread::spawn(move || {
             let res = (|| -> Result<usize, String> {
                 let db = Db::open(&data_dir)?;
@@ -2186,6 +2267,7 @@ impl RecallioApp {
             let _ = tx.send(res);
         });
         self.export_job = Some(rx);
+        self.export_path = Some(export_path);
         self.status = self.t("status_exporting").to_string();
     }
 

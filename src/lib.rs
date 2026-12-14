@@ -5,6 +5,7 @@ pub mod db;
 pub mod i18n;
 pub mod lang;
 pub mod models;
+pub mod platform;
 pub mod richtext;
 pub mod srs;
 pub mod transcribe;

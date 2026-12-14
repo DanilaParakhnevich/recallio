@@ -56,6 +56,32 @@
 cargo run --release
 ```
 
+### Android
+
+Мобильная версия использует то же ядро (`recallio` собирается ещё и как `cdylib`),
+точкой входа служит `android_main` из `src/platform/android.rs`, а Gradle-проект
+лежит в `android/`. Приложение запускается в `GameActivity`, файлы для импорта/экспорта
+открываются через системный выбор документов (Storage Access Framework), данные хранятся
+во внутреннем каталоге приложения.
+
+Для локальной сборки APK нужны:
+
+- Rust targets: `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`
+- [cargo-ndk](https://github.com/bbqsrc/cargo-ndk): `cargo install cargo-ndk`
+- Android SDK (platform 35, build-tools 35.0.0), NDK 27 (`ndk;27.2.12479018`) и JDK 17
+- Gradle 8.9 (или обёртка Android Studio)
+
+```bash
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+  -o android/app/src/main/jniLibs build --release --lib
+cd android
+gradle assembleDebug
+```
+
+Готовый APK появится в `android/app/build/outputs/apk/debug/app-debug.apk`
+(подписан debug-ключом). Для публикации в Google Play нужен собственный release-ключ
+и `gradle assembleRelease` с настроенной подписью.
+
 ## Релизы
 
 Новая версия публикуется пушем тега `vX.Y.Z` (номер должен совпадать с `version` в `Cargo.toml`):
@@ -65,9 +91,14 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-GitHub Actions (`.github/workflows/release.yml`) соберёт `recallio.exe` под Windows x64,
-упакует в `recallio-vX.Y.Z-windows-x64.zip` и приложит файл к GitHub Release.
-Иконка и версия приложения вшиваются в exe через `build.rs` (`assets/icon.ico`, `assets/icon.png`).
+GitHub Actions (`.github/workflows/release.yml`) соберёт:
+
+- Windows x64 — `recallio.exe`, упакованный в `recallio-vX.Y.Z-windows-x64.zip`;
+- Android — `recallio-vX.Y.Z-android.apk` (debug-подпись, архивы `arm64-v8a`,
+  `armeabi-v7a`, `x86_64`).
+
+Оба файла прикладываются к одному GitHub Release. Иконка и версия Windows-приложения
+вшиваются в exe через `build.rs` (`assets/icon.ico`, `assets/icon.png`).
 
 Windows binaries are code-signed by the [SignPath Foundation](https://signpath.org/).
 
@@ -80,13 +111,17 @@ Windows binaries are code-signed by the [SignPath Foundation](https://signpath.o
 - `src/transcribe.rs` — подбор транскрипции (Dictionary API + Викисловарь).
 - `src/tts.rs` — озвучка (Google TTS + espeak-ng фолбэк).
 - `src/audio.rs` — воспроизведение через `rodio`.
-- `src/app.rs` — GUI на `eframe`/`egui`.
+- `src/app.rs` — GUI на `eframe`/`egui` (десктоп и компактный Android-режим).
+- `src/platform/` — платформенный слой: `desktop.rs` (файловые диалоги `rfd`,`ProjectDirs`)
+  и `android.rs` (`android_main`, JNI-мост к системному выбору файлов).
+- `android/` — Gradle-модуль Android (`MainActivity` на `GameActivity`, манифест, ресурсы и иконки).
 - `src/lang.rs` — список языков и автоопределение.
 
 ## Где хранятся данные
 
 Каталог данных ОС (через `directories::ProjectDirs`), на Windows —
 `%APPDATA%\recallio\Recallio\data`: база `recallio.db`, аудио в `audio/`, медиа в `media/`.
+На Android те же файлы лежат во внутреннем каталоге приложения (`AndroidApp::internal_data_path()`).
 
 ## Тесты
 

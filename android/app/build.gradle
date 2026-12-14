@@ -1,0 +1,65 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Keep the Android version in sync with Cargo.toml.
+def cargoVersion = '0.1.0'
+def cargoToml = new File(rootProject.projectDir, '../Cargo.toml')
+if (cargoToml.exists()) {
+    def matcher = (cargoToml.text =~ /(?m)^version\s*=\s*"([^"]+)"/)
+    if (matcher.find()) {
+        cargoVersion = matcher.group(1)
+    }
+}
+def versionParts = cargoVersion.tokenize('.')
+def computedVersionCode = 1
+try {
+    if (versionParts.size() >= 3) {
+        int major = versionParts[0].replaceAll(/[^0-9].*/, '') as int
+        int minor = versionParts[1].replaceAll(/[^0-9].*/, '') as int
+        int patch = versionParts[2].replaceAll(/[^0-9].*/, '') as int
+        computedVersionCode = major * 10000 + minor * 100 + patch
+    } else if (versionParts.size() > 0) {
+        computedVersionCode = math.max(1, versionParts[0].replaceAll(/[^0-9].*/, '') as int)
+    }
+} catch (Exception ignored) {
+    computedVersionCode = 1
+}
+
+android {
+    namespace 'com.recallio.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.recallio.app'
+        minSdk 26
+        targetSdk 35
+        versionCode computedVersionCode
+        versionName cargoVersion
+        ndk {
+            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        }
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs = ['src/main/jniLibs']
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.games:games-activity:3.0.5'
+}

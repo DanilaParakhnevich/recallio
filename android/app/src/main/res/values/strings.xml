@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Recallio</string>
+    <string name="export_saved">File saved</string>
+    <string name="export_failed">Export failed</string>
+</resources>
