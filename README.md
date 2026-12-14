@@ -72,7 +72,7 @@ cargo run --release
 - Gradle 8.9 (или обёртка Android Studio)
 
 ```bash
-cargo ndk -p 26 -t arm64-v8a -t armeabi-v7a -t x86_64 \
+cargo ndk --platform 26 -t arm64-v8a -t armeabi-v7a -t x86_64 \
   -o android/app/src/main/jniLibs build --release --lib
 cd android
 gradle assembleDebug
