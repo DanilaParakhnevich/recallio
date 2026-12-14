@@ -56,6 +56,8 @@ pub fn tr(lang: UiLang, key: &str) -> &str {
         (En, "tab_settings") => "Settings",
         (Ru, "tagline") => "интервальные повторения",
         (En, "tagline") => "spaced repetition",
+        (Ru, "version") => "Версия {0}",
+        (En, "version") => "Version {0}",
         (Ru, "deck_name") => "Название колоды",
         (En, "deck_name") => "Deck name",
         (Ru, "deck_stats") => "{0} карточек · {1} к повторению",

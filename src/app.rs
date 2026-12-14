@@ -2428,6 +2428,14 @@ impl RecallioApp {
                                 .color(self.palette.text_dim),
                         );
                     });
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(self.tf("version", &[env!("CARGO_PKG_VERSION")]))
+                            .size(11.0)
+                            .color(self.palette.text_dim),
+                    );
+                });
             });
     }
 }
@@ -2862,6 +2870,44 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_show_app_version() {
+        let (db, dir) = temp_db();
+        let ctx = egui::Context::default();
+        let mut app = RecallioApp::with_ctx(&ctx, db);
+        app.tab = Tab::Settings;
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 2200.0),
+        ));
+        let mut out = ctx.run_ui(input, |ui| {
+            app.main_panel(ui);
+        });
+        fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect(&cs.shape, &mut texts);
+        }
+        out.textures_delta.clear();
+        let expected = app.tf("version", &[env!("CARGO_PKG_VERSION")]);
+        assert!(
+            texts.iter().any(|t| t.contains(&expected)),
+            "settings should render {expected:?}, got {texts:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

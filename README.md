@@ -56,6 +56,19 @@
 cargo run --release
 ```
 
+## Релизы
+
+Новая версия публикуется пушем тега `vX.Y.Z` (номер должен совпадать с `version` в `Cargo.toml`):
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+GitHub Actions (`.github/workflows/release.yml`) соберёт `recallio.exe` под Windows x64,
+упакует в `recallio-vX.Y.Z-windows-x64.zip` и приложит файл к GitHub Release.
+Иконка и версия приложения вшиваются в exe через `build.rs` (`assets/icon.ico`, `assets/icon.png`).
+
 ## Структура
 
 - `src/db.rs` — хранилище SQLite (`rusqlite`, bundled), схема и запросы.
