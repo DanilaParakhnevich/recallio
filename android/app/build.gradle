@@ -15,12 +15,12 @@ def versionParts = cargoVersion.tokenize('.')
 def computedVersionCode = 1
 try {
     if (versionParts.size() >= 3) {
-        int major = versionParts[0].replaceAll(/[^0-9].*/, '') as int
-        int minor = versionParts[1].replaceAll(/[^0-9].*/, '') as int
-        int patch = versionParts[2].replaceAll(/[^0-9].*/, '') as int
+        int major = versionParts[0].replaceAll(/[^0-9].*/, '').toInteger()
+        int minor = versionParts[1].replaceAll(/[^0-9].*/, '').toInteger()
+        int patch = versionParts[2].replaceAll(/[^0-9].*/, '').toInteger()
         computedVersionCode = major * 10000 + minor * 100 + patch
     } else if (versionParts.size() > 0) {
-        computedVersionCode = math.max(1, versionParts[0].replaceAll(/[^0-9].*/, '') as int)
+        computedVersionCode = Math.max(1, versionParts[0].replaceAll(/[^0-9].*/, '').toInteger())
     }
 } catch (Exception ignored) {
     computedVersionCode = 1
