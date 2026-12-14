@@ -69,6 +69,8 @@ GitHub Actions (`.github/workflows/release.yml`) соберёт `recallio.exe` �
 упакует в `recallio-vX.Y.Z-windows-x64.zip` и приложит файл к GitHub Release.
 Иконка и версия приложения вшиваются в exe через `build.rs` (`assets/icon.ico`, `assets/icon.png`).
 
+Windows binaries are code-signed by the [SignPath Foundation](https://signpath.org/).
+
 ## Структура
 
 - `src/db.rs` — хранилище SQLite (`rusqlite`, bundled), схема и запросы.
