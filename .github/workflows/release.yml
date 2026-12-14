@@ -103,7 +103,7 @@ jobs:
 
       - name: Build native libraries
         run: |
-          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+          cargo ndk -p 26 -t arm64-v8a -t armeabi-v7a -t x86_64 \
             -o android/app/src/main/jniLibs \
             build --release --locked --lib
 

@@ -62,6 +62,7 @@ pub type AppHandle = ();
 
 /// Start the eframe application.
 pub fn launch(db: Db, app_handle: AppHandle) -> eframe::Result<()> {
+    #[allow(unused_mut)]
     let mut viewport = eframe::egui::ViewportBuilder::default();
     #[cfg(not(target_os = "android"))]
     {
